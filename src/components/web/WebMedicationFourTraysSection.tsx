@@ -55,14 +55,33 @@ export function WebMedicationFourTraysSection({
   onOpenSettings,
 }: WebMedicationFourTraysSectionProps) {
   const [editableDoses, setEditableDoses] = useState<MedicationDose[]>(state.doses);
+  const [hasUnsavedEdits, setHasUnsavedEdits] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [resetting, setResetting] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
 
   useEffect(() => {
-    setEditableDoses(state.doses);
-  }, [state.doses]);
+    if (!hasUnsavedEdits) {
+      setEditableDoses(state.doses);
+      return;
+    }
+    // Sync live hardware status (daUong/taken & alarmActive) without overwriting unsaved user input
+    setEditableDoses((prev) =>
+      prev.map((localDose) => {
+        const remote = state.doses.find((d) => d.id === localDose.id);
+        return remote
+          ? {
+              ...localDose,
+              taken: remote.taken,
+              takenAt: remote.takenAt,
+              alarmActive: remote.alarmActive,
+              irClearedAt: remote.irClearedAt,
+            }
+          : localDose;
+      })
+    );
+  }, [state.doses, hasUnsavedEdits]);
 
   const grouped = groupDosesByPeriod(editableDoses);
   const totalCount = editableDoses.length;
@@ -74,6 +93,7 @@ export function WebMedicationFourTraysSection({
     field: keyof MedicationDose,
     value: string | number
   ) => {
+    setHasUnsavedEdits(true);
     setEditableDoses((prev) =>
       prev.map((d) => (d.id === id ? { ...d, [field]: value } : d))
     );
@@ -99,25 +119,28 @@ export function WebMedicationFourTraysSection({
       taken: false,
       alarmActive: false,
     };
+    setHasUnsavedEdits(true);
     setEditableDoses((prev) => [...prev, newPack]);
     setNotice(
-      `Đã thêm một lịch/túm thuốc mới vào Khay ${trayNumber} · Buổi ${period}. Hãy chỉnh giờ và bấm "Lưu toàn bộ lịch 4 khay".`
+      `Đã thêm một lịch/túm thuốc mới vào Khay ${trayNumber} · Buổi ${period}. Hãy chỉnh giờ và bấm "Lưu toàn bộ lịch 4 khay lên Firebase".`
     );
   };
 
   const handleRemovePack = (doseId: string, period: DayPeriod) => {
     const countInPeriod = editableDoses.filter((d) => d.period === period).length;
     if (countInPeriod <= 1) return;
+    setHasUnsavedEdits(true);
     setEditableDoses((prev) => prev.filter((d) => d.id !== doseId));
-    setNotice('Đã xóa túm thuốc khỏi lịch. Bấm "Lưu toàn bộ lịch 4 khay" để xác nhận.');
+    setNotice('Đã xóa túm thuốc khỏi lịch. Bấm "Lưu toàn bộ lịch 4 khay lên Firebase" để xác nhận.');
   };
 
   const handleSaveAll = async () => {
     setSaving(true);
     try {
       await onSaveDoses(editableDoses);
+      setHasUnsavedEdits(false);
       setNotice(
-        'Đã lưu lịch giờ đẩy khay & ghi chú trước khi uống cho cả 4 khay thuốc!'
+        'Đã lưu lịch giờ đẩy khay & ghi chú trước khi uống lên Firebase Realtime Database (/pillBox)!'
       );
     } finally {
       setSaving(false);
@@ -140,8 +163,9 @@ export function WebMedicationFourTraysSection({
   const handleReset = async () => {
     setResetting(true);
     try {
+      setHasUnsavedEdits(false);
       await onResetDoses();
-      setNotice('Đã đặt lại trạng thái 4 khay thuốc cho ngày mới.');
+      setNotice('Đã đặt lại trạng thái 4 khay thuốc (daUong: false) trên Firebase.');
     } finally {
       setResetting(false);
     }
@@ -185,7 +209,7 @@ export function WebMedicationFourTraysSection({
             className="min-h-[44px] px-4 py-2 rounded-xl bg-[#0D9488] hover:bg-[#0F766E] text-white font-bold text-[0.92rem] flex items-center gap-2 shadow-sm whitespace-nowrap"
           >
             <Save className="w-4 h-4 shrink-0" aria-hidden="true" />
-            <span>{saving ? 'Đang lưu...' : 'Lưu toàn bộ lịch 4 khay'}</span>
+            <span>{saving ? 'Đang lưu lên Firebase...' : 'Lưu lịch 4 khay lên Firebase'}</span>
           </button>
 
           <button
@@ -329,10 +353,14 @@ export function WebMedicationFourTraysSection({
                               <span>LED SÁNG · ĐANG PHÁT NHẮC</span>
                             </span>
                           )}
-                          {dose.taken && (
+                          {dose.taken ? (
                             <span className="px-2.5 py-1 rounded-lg bg-[#16A34A] text-white text-[0.78rem] font-extrabold flex items-center gap-1">
                               <CheckCircle2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                              <span>Đã lấy lúc {dose.takenAt || 'xong'}</span>
+                              <span>Đã lấy thuốc · {dose.takenAt || 'xong'} (daUong: true)</span>
+                            </span>
+                          ) : (
+                            <span className="px-2.5 py-1 rounded-lg bg-slate-200 text-[#334155] text-[0.78rem] font-extrabold">
+                              Chưa lấy thuốc (daUong: false)
                             </span>
                           )}
                           {canDelete && (

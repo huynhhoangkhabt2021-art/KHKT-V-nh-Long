@@ -27,13 +27,24 @@ import type {
   AppView,
   AuthUser,
   EmergencyMedicalCard,
+  EnvironmentReading,
   FamilyHealthAlert,
   FeelingMood,
+  HardwareAlertState,
   MedicalRecordProfile,
   MedicationDose,
   SmartHealthState,
   SosContact,
 } from './types/health';
+import {
+  clearHardwareAlertOnRtdb,
+  subscribeRtdbAlerts,
+  subscribeRtdbPillBox,
+  subscribeRtdbSensors,
+  writeHardwareAlertToRtdb,
+  writePillBoxToRtdb,
+  writeSensorsToRtdb,
+} from './services/firebaseRtdbService';
 import {
   ackEsp32Commands,
   acknowledgeAlert,
@@ -54,6 +65,7 @@ import {
 } from './services/smartHealthClient';
 import {
   buildSmsHref,
+  createSeedSmartHealthState,
   findDueTrayAlarms,
   formatClockTime,
 } from './utils/healthLogic';
@@ -128,8 +140,34 @@ export default function App() {
 
   const [healthState, setHealthState] = useState<SmartHealthState | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [hasLiveSensorData, setHasLiveSensorData] = useState(false);
+  const [rtdbError, setRtdbError] = useState<string | null>(null);
+  const [hardwareAlert, setHardwareAlert] = useState<HardwareAlertState>({
+    isAlert: false,
+    message: '',
+  });
   const dosesRef = useRef<MedicationDose[]>([]);
   dosesRef.current = healthState?.doses ?? [];
+
+  const rtdbSensorsRef = useRef<{
+    environment: EnvironmentReading;
+    purifier: SmartHealthState['purifier'];
+  } | null>(null);
+  const rtdbDosesRef = useRef<MedicationDose[] | null>(null);
+  const prevHardwareAlertRef = useRef<boolean>(false);
+
+  const mergeWithLiveRtdb = useCallback((base: SmartHealthState): SmartHealthState => {
+    return {
+      ...base,
+      ...(rtdbSensorsRef.current
+        ? {
+            environment: rtdbSensorsRef.current.environment,
+            purifier: rtdbSensorsRef.current.purifier,
+          }
+        : {}),
+      ...(rtdbDosesRef.current ? { doses: rtdbDosesRef.current } : {}),
+    };
+  }, []);
 
   useEffect(() => {
     document.documentElement.style.setProperty('--app-font-size', `${fontSize}px`);
@@ -148,14 +186,14 @@ export default function App() {
   const fetchState = useCallback(async () => {
     try {
       const data = await fetchHealthState();
-      setHealthState(data);
+      setHealthState(mergeWithLiveRtdb(data));
       setLoadError(null);
     } catch {
       setLoadError('Đang kết nối lại với hệ thống...');
     }
-  }, []);
+  }, [mergeWithLiveRtdb]);
 
-  // Load main state & silently restore session if token exists
+  // Load base profile/docs state & silently restore session if token exists
   useEffect(() => {
     let active = true;
     const initApp = async () => {
@@ -173,7 +211,7 @@ export default function App() {
         }
         if (active) {
           setUser(result.user);
-          if (result.state) setHealthState(result.state);
+          if (result.state) setHealthState(mergeWithLiveRtdb(result.state));
         }
       } catch {
         // Keep public portal usable even if auth check fails
@@ -183,32 +221,151 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [authToken, fetchState]);
+  }, [authToken, fetchState, mergeWithLiveRtdb]);
 
-  // Poll live ESP32 sensor updates every 5 seconds
+  // Subscribe to all 3 Firebase Realtime Database branches: sensors, pillBox, alerts
   useEffect(() => {
-    const interval = window.setInterval(() => {
-      void fetchState();
-    }, 5000);
-    return () => window.clearInterval(interval);
-  }, [fetchState]);
+    const emptyDoseTemplate = createSeedSmartHealthState().doses;
+
+    const handleRtdbErr = (branch: string) => (err: Error) => {
+      console.warn(`Firebase RTDB ${branch} listener error:`, err);
+      setRtdbError(
+        `Chưa đọc được nhánh /${branch} trên Firebase (${err.message}). Vui lòng kiểm tra Rules của Realtime Database.`
+      );
+    };
+
+    const unsubSensors = subscribeRtdbSensors(
+      ({ environment, purifier, hasLiveData }) => {
+        setRtdbError(null);
+        setHasLiveSensorData(hasLiveData);
+        if (hasLiveData) {
+          rtdbSensorsRef.current = { environment, purifier };
+          setHealthState((prev) =>
+            prev
+              ? { ...prev, environment, purifier }
+              : mergeWithLiveRtdb(createSeedSmartHealthState())
+          );
+        }
+      },
+      handleRtdbErr('sensors')
+    );
+
+    const unsubPillBox = subscribeRtdbPillBox(
+      emptyDoseTemplate,
+      ({ doses, hasLiveData }) => {
+        setRtdbError(null);
+        if (hasLiveData) {
+          rtdbDosesRef.current = doses;
+          setHealthState((prev) =>
+            prev
+              ? { ...prev, doses }
+              : mergeWithLiveRtdb(createSeedSmartHealthState())
+          );
+        }
+      },
+      handleRtdbErr('pillBox')
+    );
+
+    const unsubAlerts = subscribeRtdbAlerts(
+      (alert) => {
+        setRtdbError(null);
+        setHardwareAlert(alert);
+        if (alert.isAlert && !prevHardwareAlertRef.current) {
+          playAlertChime();
+          setSosOpen(true);
+          speakVietnamese(
+            alert.message
+              ? `Cảnh báo khẩn cấp từ thiết bị: ${alert.message}`
+              : 'Phát hiện tín hiệu cảnh báo khẩn cấp SOS từ thiết bị!'
+          );
+          if (
+            typeof window !== 'undefined' &&
+            'Notification' in window &&
+            window.Notification.permission === 'granted'
+          ) {
+            try {
+              new window.Notification('KHẨN CẤP SOS TỪ THIẾT BỊ', {
+                body: alert.message || 'Phát hiện tín hiệu SOS từ phần cứng!',
+              });
+            } catch {
+              // Ignore notification restrictions
+            }
+          }
+        }
+        prevHardwareAlertRef.current = alert.isAlert;
+      },
+      handleRtdbErr('alerts')
+    );
+
+    return () => {
+      unsubSensors();
+      unsubPillBox();
+      unsubAlerts();
+    };
+  }, [mergeWithLiveRtdb]);
 
   const handleTriggerAlarm = useCallback(async (doseId: string) => {
+    const nextLocal = dosesRef.current.map((d) =>
+      d.id === doseId ? { ...d, alarmActive: true } : d
+    );
+    rtdbDosesRef.current = nextLocal;
+    setHealthState((prev) => (prev ? { ...prev, doses: nextLocal } : prev));
+    void writePillBoxToRtdb(nextLocal).catch(() => undefined);
     const next = await triggerTrayAlarm(doseId);
-    setHealthState(next);
+    setHealthState((prev) => ({
+      ...next,
+      ...(rtdbSensorsRef.current ?? {}),
+      doses: nextLocal,
+      ...(prev ? {} : {}),
+    }));
   }, []);
 
   const handleIrCleared = useCallback(async (doseId: string) => {
     stopSpeaking();
+    const nowTime = formatClockTime(new Date());
+    const nextLocal = dosesRef.current.map((d) =>
+      d.id === doseId
+        ? { ...d, alarmActive: false, taken: true, takenAt: nowTime, irClearedAt: nowTime }
+        : d
+    );
+    rtdbDosesRef.current = nextLocal;
+    setHealthState((prev) => (prev ? { ...prev, doses: nextLocal } : prev));
+    void writePillBoxToRtdb(nextLocal).catch(() => undefined);
     const next = await clearTrayIr({ doseId });
-    setHealthState(next);
+    setHealthState({
+      ...next,
+      ...(rtdbSensorsRef.current ?? {}),
+      doses: nextLocal,
+    });
   }, []);
 
   const handleIrClearedByTrayNumber = useCallback(
     async (trayNumber: 1 | 2 | 3 | 4) => {
       stopSpeaking();
+      const nowTime = formatClockTime(new Date());
+      let cleared = false;
+      const nextLocal = dosesRef.current.map((d) => {
+        if (!cleared && d.trayNumber === trayNumber && (d.alarmActive || !d.taken)) {
+          cleared = true;
+          return {
+            ...d,
+            alarmActive: false,
+            taken: true,
+            takenAt: nowTime,
+            irClearedAt: nowTime,
+          };
+        }
+        return d;
+      });
+      rtdbDosesRef.current = nextLocal;
+      setHealthState((prev) => (prev ? { ...prev, doses: nextLocal } : prev));
+      void writePillBoxToRtdb(nextLocal).catch(() => undefined);
       const next = await clearTrayIr({ trayNumber });
-      setHealthState(next);
+      setHealthState({
+        ...next,
+        ...(rtdbSensorsRef.current ?? {}),
+        doses: nextLocal,
+      });
     },
     []
   );
@@ -272,8 +429,22 @@ export default function App() {
   };
 
   const handleTakeDose = async (doseId: string) => {
+    const nowTime = formatClockTime(new Date());
+    const nextLocal = dosesRef.current.map((d) =>
+      d.id === doseId
+        ? { ...d, taken: true, takenAt: nowTime, alarmActive: false }
+        : d
+    );
+    rtdbDosesRef.current = nextLocal;
+    setHealthState((prev) => (prev ? { ...prev, doses: nextLocal } : prev));
+    void writePillBoxToRtdb(nextLocal).catch(() => undefined);
+
     const data = await openTrayDose(doseId);
-    setHealthState(data.state);
+    setHealthState({
+      ...data.state,
+      ...(rtdbSensorsRef.current ?? {}),
+      doses: nextLocal,
+    });
     if (data.dose) {
       speakVietnamese(
         `Đã mở khay số ${data.dose.trayNumber || ''} và ghi nhận uống ${data.dose.medicineName || 'thuốc'}.`
@@ -283,8 +454,23 @@ export default function App() {
 
   const handleResetDoses = async () => {
     stopSpeaking();
+    const nextLocal = dosesRef.current.map((d) => ({
+      ...d,
+      taken: false,
+      takenAt: undefined,
+      alarmActive: false,
+      irClearedAt: undefined,
+    }));
+    rtdbDosesRef.current = nextLocal;
+    setHealthState((prev) => (prev ? { ...prev, doses: nextLocal } : prev));
+    void writePillBoxToRtdb(nextLocal).catch(() => undefined);
+
     const next = await resetAllTrays();
-    setHealthState(next);
+    setHealthState({
+      ...next,
+      ...(rtdbSensorsRef.current ?? {}),
+      doses: nextLocal,
+    });
   };
 
   const handleSendFeeling = async (
@@ -292,7 +478,7 @@ export default function App() {
     note?: string
   ) => {
     const data = await submitFeeling(mood, note);
-    setHealthState(data.state);
+    setHealthState(mergeWithLiveRtdb(data.state));
     if (data.alert) {
       playAlertChime();
       triggerBrowserWebNotification(data.alert);
@@ -305,7 +491,7 @@ export default function App() {
     note?: string
   ) => {
     const data = await notifyPoorHealthAlert({ reason, note });
-    setHealthState(data.state);
+    setHealthState(mergeWithLiveRtdb(data.state));
     if (data.alert) {
       playAlertChime();
       triggerBrowserWebNotification(data.alert);
@@ -315,17 +501,17 @@ export default function App() {
 
   const handleAckAlert = async (alertId?: string) => {
     const next = await acknowledgeAlert(alertId);
-    setHealthState(next);
+    setHealthState(mergeWithLiveRtdb(next));
   };
 
   const handleAddCustomDoc = async (payload: NewCustomDocPayload) => {
     const next = await addCustomDocItem(payload);
-    setHealthState(next);
+    setHealthState(mergeWithLiveRtdb(next));
   };
 
   const handleDeleteCustomDoc = async (id: string) => {
     const next = await deleteCustomDocItem(id);
-    setHealthState(next);
+    setHealthState(mergeWithLiveRtdb(next));
   };
 
   const handleSaveSettings = async (payload: {
@@ -334,8 +520,19 @@ export default function App() {
     doses?: MedicationDose[];
     medicalRecord?: MedicalRecordProfile;
   }) => {
+    if (payload.doses) {
+      rtdbDosesRef.current = payload.doses;
+      setHealthState((prev) =>
+        prev ? { ...prev, doses: payload.doses! } : prev
+      );
+      await writePillBoxToRtdb(payload.doses).catch((err) => {
+        setRtdbError(
+          `Không ghi được lịch 4 khay lên Firebase (/pillBox): ${err instanceof Error ? err.message : String(err)}`
+        );
+      });
+    }
     const next = await saveHealthSettings(payload);
-    setHealthState(next);
+    setHealthState(mergeWithLiveRtdb(next));
   };
 
   const handleAddQuickContact = async (name: string, phone: string) => {
@@ -354,40 +551,70 @@ export default function App() {
   };
 
   const handleSendEsp32Packet = async (packet: {
+    pm25?: number;
     mq135Aqi: number;
     mq135Ppm: number;
     temperature: number;
     humidity: number;
-    source?: 'esp32-http' | 'esp32-serial';
+    fanSpeed?: number;
+    source?: 'esp32-http' | 'esp32-serial' | 'firebase-rtdb';
   }) => {
-    const next = await sendEsp32Telemetry(packet);
-    setHealthState(next);
+    const pm25 = packet.pm25 ?? Number((packet.mq135Aqi * 0.42).toFixed(1));
+    await writeSensorsToRtdb({
+      pm25,
+      aqi: packet.mq135Aqi,
+      temperature: packet.temperature,
+      humidity: packet.humidity,
+      fanSpeed: packet.fanSpeed,
+    }).catch((err) => {
+      setRtdbError(
+        `Không ghi được cảm biến lên Firebase (/sensors): ${err instanceof Error ? err.message : String(err)}`
+      );
+    });
+    const next = await sendEsp32Telemetry({
+      mq135Aqi: packet.mq135Aqi,
+      mq135Ppm: packet.mq135Ppm,
+      temperature: packet.temperature,
+      humidity: packet.humidity,
+      source: packet.source === 'esp32-serial' ? 'esp32-serial' : 'esp32-http',
+    });
+    setHealthState(mergeWithLiveRtdb(next));
   };
 
   const handleAckCommands = async () => {
     const next = await ackEsp32Commands();
-    setHealthState(next);
+    setHealthState(mergeWithLiveRtdb(next));
   };
 
   const handleSosCancel = async () => {
     setSosOpen(false);
+    setHardwareAlert((prev) => ({ ...prev, isAlert: false }));
+    prevHardwareAlertRef.current = false;
+    void clearHardwareAlertOnRtdb().catch(() => undefined);
     const data = await postSosEvent({ status: 'cancelled' });
-    setHealthState(data.state);
+    setHealthState(mergeWithLiveRtdb(data.state));
   };
 
   const handleSosDispatch = useCallback(
     async (opts?: { contactName?: string; sentCount?: number }) => {
+      void writeHardwareAlertToRtdb({
+        isAlert: true,
+        message: opts?.contactName
+          ? `Kích hoạt SOS khẩn cấp tới ${opts.contactName}`
+          : 'Người cao tuổi kích hoạt SOS khẩn cấp trên ứng dụng web!',
+        source: 'web-sos',
+      }).catch(() => undefined);
       const data = await postSosEvent({
         status: 'dispatched',
         contactName: opts?.contactName,
         sentCount: opts?.sentCount,
       });
-      setHealthState(data.state);
+      setHealthState(mergeWithLiveRtdb(data.state));
       if (data.alert) {
         triggerBrowserWebNotification(data.alert);
       }
     },
-    []
+    [mergeWithLiveRtdb]
   );
 
   const primaryContact = healthState?.sosContacts[0];
@@ -420,6 +647,51 @@ export default function App() {
           setSosOpen(true);
         }}
       />
+
+      {/* Real-time Hardware SOS Alert Banner from Firebase RTDB /alerts */}
+      {hardwareAlert.isAlert && (
+        <div
+          role="alert"
+          aria-live="assertive"
+          className="bg-[#991B1B] border-b-2 border-[#FCA5A5] text-white px-4 sm:px-6 py-3.5 print:hidden"
+        >
+          <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-start sm:items-center gap-2.5 text-[0.96rem]">
+              <BellRing
+                className="w-5 h-5 text-amber-300 animate-pulse shrink-0 mt-0.5 sm:mt-0"
+                aria-hidden="true"
+              />
+              <div>
+                <span className="font-extrabold uppercase">
+                  CẢNH BÁO SOS TỪ PHẦN CỨNG (/alerts):{' '}
+                </span>
+                <span className="font-semibold">
+                  {hardwareAlert.message || 'Phát hiện tín hiệu khẩn cấp!'} (
+                  {hardwareAlert.timestamp || '--:--'})
+                </span>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setSosOpen(true)}
+                className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-white text-[#991B1B] font-extrabold text-[0.86rem]"
+              >
+                Mở màn hình SOS
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleSosCancel()}
+                className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-[#16A34A] hover:bg-[#15803D] text-white font-bold text-[0.86rem] flex items-center gap-1"
+              >
+                <Check className="w-4 h-4 shrink-0" aria-hidden="true" />
+                <span>Đã xử lý / Tắt SOS</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Global Web Notification Banner When Elderly Health Is Poor or SOS Triggered */}
       {unackedAlert && (
@@ -543,8 +815,14 @@ export default function App() {
             <WebSensorsAndAutoPurifierSection
               state={healthState}
               darkMode={darkMode}
+              hasLiveSensorData={hasLiveSensorData}
+              rtdbError={rtdbError}
               onSimulateAir={(packet) =>
-                handleSendEsp32Packet({ ...packet, source: 'esp32-http' })
+                handleSendEsp32Packet({
+                  ...packet,
+                  mq135Aqi: packet.aqi,
+                  source: 'firebase-rtdb',
+                })
               }
             />
           )}
@@ -622,6 +900,7 @@ export default function App() {
       {sosOpen && healthState && (
         <SosOverlay
           contacts={healthState.sosContacts}
+          hardwareAlertMessage={hardwareAlert.isAlert ? hardwareAlert.message : null}
           onCancel={() => void handleSosCancel()}
           onDispatch={() => void handleSosDispatch()}
         />

@@ -350,21 +350,19 @@ export function normalizeDocCategoryLabel(
 export function createSeedSmartHealthState(now: Date = new Date()): SmartHealthState {
   const nowTime = formatClockTime(now);
   const initialEnv: EnvironmentReading = {
-    aqi: 32,
-    mq135Ppm: 168,
-    temperature: 26.4,
-    humidity: 58,
-    source: 'seed',
+    aqi: 0,
+    pm25: 0,
+    mq135Ppm: 0,
+    temperature: 0,
+    humidity: 0,
+    fanSpeed: 0,
+    source: 'firebase-rtdb',
     updatedAt: nowTime,
   };
 
   return {
     environment: initialEnv,
-    purifier: computeAutoPurifierState(
-      initialEnv.aqi,
-      initialEnv.temperature,
-      initialEnv.humidity
-    ),
+    purifier: computeAutoPurifierState(0, 26, 55),
     doses: [
       {
         id: 'tray-1',

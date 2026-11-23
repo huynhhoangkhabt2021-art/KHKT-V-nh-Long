@@ -16,12 +16,14 @@ import { speakVietnamese, stopSpeaking } from '../utils/speech';
 
 interface SosOverlayProps {
   contacts: SosContact[];
+  hardwareAlertMessage?: string | null;
   onCancel: () => void;
   onDispatch: () => void;
 }
 
 export function SosOverlay({
   contacts,
+  hardwareAlertMessage,
   onCancel,
   onDispatch,
 }: SosOverlayProps) {
@@ -82,6 +84,11 @@ export function SosOverlay({
           <h2 className="text-[26px] font-extrabold text-[#DC2626] leading-tight">
             ĐÃ GỬI TÍN HIỆU CẤP CỨU
           </h2>
+          {hardwareAlertMessage && (
+            <div className="rounded-xl bg-[#FEF2F2] border border-red-300 px-3.5 py-2.5 text-[16px] font-bold text-[#991B1B]">
+              Tín hiệu thiết bị: {hardwareAlertMessage}
+            </div>
+          )}
           <p className="text-[19px] text-[#0F172A] leading-relaxed">
             Hệ thống đã báo khẩn cấp trên trang web tới{' '}
             <strong className="font-bold">
@@ -149,6 +156,11 @@ export function SosOverlay({
             </span>{' '}
             giây
           </p>
+          {hardwareAlertMessage && (
+            <div className="mt-3 rounded-2xl bg-white/15 border border-white/40 px-4 py-2.5 text-[17px] font-bold text-white">
+              Cảnh báo từ phần cứng: {hardwareAlertMessage}
+            </div>
+          )}
         </div>
 
         <button

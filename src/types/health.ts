@@ -48,11 +48,20 @@ export interface MedicationDose {
 
 export interface EnvironmentReading {
   aqi: number;
+  pm25?: number;
   mq135Ppm: number;
   temperature: number; // °C
   humidity: number; // %
-  source: 'seed' | 'esp32-http' | 'esp32-serial';
+  fanSpeed?: number | string;
+  source: 'seed' | 'esp32-http' | 'esp32-serial' | 'firebase-rtdb';
   updatedAt: string;
+}
+
+export interface HardwareAlertState {
+  isAlert: boolean;
+  message: string;
+  timestamp?: string;
+  source?: string;
 }
 
 export interface AutoPurifierStatus {

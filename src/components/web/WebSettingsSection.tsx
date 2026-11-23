@@ -22,11 +22,13 @@ interface WebSettingsSectionProps {
   fontSize: number;
   onChangeFontSize: (nextSize: number) => void;
   onSendEsp32Packet: (packet: {
+    pm25?: number;
     mq135Aqi: number;
     mq135Ppm: number;
     temperature: number;
     humidity: number;
-    source?: 'esp32-http' | 'esp32-serial';
+    fanSpeed?: number;
+    source?: 'esp32-http' | 'esp32-serial' | 'firebase-rtdb';
   }) => Promise<void>;
   onIrClearedByTrayNumber: (trayNumber: 1 | 2 | 3 | 4) => Promise<void>;
   onAckCommands: () => Promise<void>;
@@ -56,9 +58,11 @@ export function WebSettingsSection({
 
   const baseUrl =
     typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000';
-  const telemetryEndpoint = `${baseUrl}/api/esp32/telemetry`;
-  const commandsEndpoint = `${baseUrl}/api/esp32/commands`;
-  const irClearedEndpoint = `${baseUrl}/api/tray/ir-cleared`;
+  const firebaseRtdbBase =
+    'https://smart-healthcare-32501-default-rtdb.asia-southeast1.firebasedatabase.app';
+  const telemetryEndpoint = `${firebaseRtdbBase}/sensors.json`;
+  const commandsEndpoint = `${firebaseRtdbBase}/pillBox.json`;
+  const irClearedEndpoint = `${firebaseRtdbBase}/alerts.json`;
 
   const arduinoSketch = `// ESP32 SMART HEALTHCARE: MQ-135 + DHT22 + Máy lọc tiết kiệm điện + 4 Servo Khay + LED + Loa + Cảm biến vật cản hồng ngoại
 #include <WiFi.h>
@@ -219,15 +223,23 @@ void loop() {
     }
   };
 
-  const handleSimulatePacket = async (aqi: number, ppm: number, label: string) => {
+  const handleSimulatePacket = async (
+    pm25: number,
+    aqi: number,
+    ppm: number,
+    fanSpeed: number,
+    label: string
+  ) => {
     setTestingEsp32(true);
     try {
       await onSendEsp32Packet({
+        pm25,
         mq135Aqi: aqi,
         mq135Ppm: ppm,
         temperature: 27.2,
         humidity: 60,
-        source: 'esp32-http',
+        fanSpeed,
+        source: 'firebase-rtdb',
       });
       setNotice(label);
     } finally {
@@ -343,28 +355,32 @@ void loop() {
                 disabled={testingEsp32}
                 onClick={() =>
                   void handleSimulatePacket(
+                    11.2,
                     30,
                     155,
-                    'Không khí sạch (30 AQI): Máy lọc đã TỰ ĐỘNG chuyển về chế độ Nghỉ Tiết kiệm điện.'
+                    0,
+                    'Đã ghi nhánh /sensors (30 AQI · fanSpeed: 0%) lên Firebase Realtime Database.'
                   )
                 }
                 className="min-h-[44px] rounded-xl bg-[#16A34A] hover:bg-[#15803D] text-white font-bold text-[0.88rem] px-3"
               >
-                Thử khí sạch (30 AQI → Nghỉ)
+                Ghi Firebase: Khí sạch (30 AQI)
               </button>
               <button
                 type="button"
                 disabled={testingEsp32}
                 onClick={() =>
                   void handleSimulatePacket(
+                    82.5,
                     165,
                     480,
-                    'Ô nhiễm cao (165 AQI): Máy lọc đã TỰ ĐỘNG bật Mức 3 Công suất tối đa.'
+                    100,
+                    'Đã ghi nhánh /sensors (165 AQI · fanSpeed: 100%) lên Firebase Realtime Database.'
                   )
                 }
                 className="min-h-[44px] rounded-xl bg-[#DC2626] hover:bg-[#B91C1C] text-white font-bold text-[0.88rem] px-3"
               >
-                Thử ô nhiễm cao (165 AQI → Mức 3)
+                Ghi Firebase: Ô nhiễm cao (165 AQI)
               </button>
             </div>
 
@@ -417,9 +433,12 @@ void loop() {
           )}
 
           <div className="rounded-xl bg-slate-950 text-teal-300 p-4 text-[0.82rem] font-mono space-y-1.5 break-all">
-            <div>POST {telemetryEndpoint}</div>
-            <div className="text-sky-300">GET  {commandsEndpoint}</div>
-            <div className="text-amber-300">POST {irClearedEndpoint}</div>
+            <div>SENSORS (/sensors): {telemetryEndpoint}</div>
+            <div className="text-sky-300">PILLBOX (/pillBox): {commandsEndpoint}</div>
+            <div className="text-amber-300">ALERTS  (/alerts):  {irClearedEndpoint}</div>
+            <div className="text-slate-400 text-[0.74rem] pt-1">
+              Fallback API URL: {baseUrl}/api/esp32/telemetry
+            </div>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
