@@ -2,39 +2,45 @@ import type {
   ActivityEventType,
   ActivityHistoryEntry,
   AlertCategory,
-  AlertCenterItem,
-  AutoPurifierStatus,
-  DataMode,
-  DispenseHistoryEntry,
-  EnvironmentHistoryPoint,
+  DeviceConnectionStatus,
   EnvironmentReading,
   FanMode,
   HealthTone,
+  IrTraySensors,
   MedicationDispenseState,
   MedicationDose,
   PurifierLevel,
   UserRole,
 } from '../types/health';
-import { formatClockTime } from './healthLogic';
+import { formatClockTime, parseTimeToMinutes } from './healthLogic';
 
+export const DEFAULT_DEVICE_ID = 'SMART_HEALTHCARE_01';
 export const ESP32_OFFLINE_THRESHOLD_MS = 45_000;
 
 export const ALERT_CATEGORY_LABELS: Record<AlertCategory, string> = {
   med_due: 'Đến giờ uống thuốc',
-  med_failed: 'Cấp phát thuốc thất bại',
-  env_abnormal: 'Môi trường bất thường',
-  esp32_offline: 'ESP32 mất kết nối',
-  sensor_error: 'Lỗi cảm biến',
+  med_failed: 'Phát thuốc thất bại',
+  esp32_offline: 'Mất kết nối ESP32',
+  env_abnormal: 'Dữ liệu cảm biến bất thường',
+  sensor_error: 'Lỗi phần cứng',
   manual_sos: 'SOS thủ công',
 };
 
 export const DISPENSE_STATE_LABELS: Record<MedicationDispenseState, string> = {
-  waiting: 'Chờ',
-  due: 'Đến giờ',
-  dispensing: 'Đang phát',
-  dispensed: 'Đã phát (Chờ uống)',
-  failed: 'Phát thất bại',
-  confirmed_taken: 'Đã xác nhận uống',
+  WAITING: 'Chờ đến giờ',
+  MEDICINE_DUE: 'Đến giờ uống',
+  DISPENSING: 'Đang đẩy khay',
+  DISPENSED: 'Đã phát (Chờ xác nhận)',
+  DISPENSE_FAILED: 'Phát thuốc thất bại',
+  USER_CONFIRMED: 'Đã xác nhận uống',
+  MISSED: 'Đã quá giờ (Bỏ lỡ)',
+};
+
+export const FAN_LEVEL_NAMES: Record<PurifierLevel, string> = {
+  0: 'Tắt / Nghỉ',
+  1: 'Thấp',
+  2: 'Trung bình',
+  3: 'Cao',
 };
 
 export function formatDateKey(date: Date = new Date()): string {
@@ -47,7 +53,8 @@ export function formatDateKey(date: Date = new Date()): string {
 export function formatIsoOrClock(ts?: string | number | null): string {
   if (ts === undefined || ts === null || ts === '') return 'Chưa ghi nhận';
   if (typeof ts === 'number' && Number.isFinite(ts)) {
-    return new Date(ts).toLocaleString('vi-VN');
+    const ms = ts < 1e12 ? ts * 1000 : ts;
+    return new Date(ms).toLocaleString('vi-VN');
   }
   const str = String(ts).trim();
   if (/^\d{10,13}$/.test(str)) {
@@ -79,7 +86,6 @@ export function parseTimestampToEpochMs(ts: unknown): number | null {
 }
 
 export function evaluateEsp32ConnectionStatus(params: {
-  mode: DataMode;
   hasLiveData: boolean;
   receivedAtMs?: number | null;
   lastTimestamp?: string | null;
@@ -88,152 +94,282 @@ export function evaluateEsp32ConnectionStatus(params: {
   thresholdMs?: number;
 }): {
   online: boolean;
-  statusLabel: 'ONLINE' | 'OFFLINE';
+  status: DeviceConnectionStatus;
+  statusLabel: 'ONLINE' | 'OFFLINE' | 'Đang chờ dữ liệu';
   lastUpdatedDisplay: string;
   reason: string;
 } {
-  if (params.mode === 'SIMULATION') {
+  const now = params.nowMs ?? Date.now();
+  const threshold = params.thresholdMs ?? ESP32_OFFLINE_THRESHOLD_MS;
+
+  if (!params.hasLiveData) {
     return {
-      online: true,
-      statusLabel: 'ONLINE',
-      lastUpdatedDisplay: params.lastTimestamp || formatClockTime(new Date()),
-      reason: 'Đang chạy dữ liệu mô phỏng (SIMULATION) — không kết nối phần cứng thật.',
+      online: false,
+      status: 'WAITING',
+      statusLabel: 'Đang chờ dữ liệu',
+      lastUpdatedDisplay: 'Chưa nhận gói tin đầu tiên',
+      reason: `Đang chờ dữ liệu từ thiết bị ${DEFAULT_DEVICE_ID} qua Firebase Realtime Database.`,
     };
   }
 
-  const now = params.nowMs ?? Date.now();
-  const threshold = params.thresholdMs ?? ESP32_OFFLINE_THRESHOLD_MS;
   const lastDisplay = params.lastTimestamp
     ? formatIsoOrClock(params.lastTimestamp)
     : params.receivedAtMs
       ? new Date(params.receivedAtMs).toLocaleString('vi-VN')
       : 'Chưa nhận dữ liệu';
 
-  if (!params.hasLiveData) {
-    return {
-      online: false,
-      statusLabel: 'OFFLINE',
-      lastUpdatedDisplay: 'Chưa nhận gói tin từ ESP32',
-      reason: 'Chưa nhận được gói dữ liệu thực tế có device_id từ ESP32 qua Firebase.',
-    };
-  }
-
   if (params.explicitOnline === false) {
     return {
       online: false,
+      status: 'OFFLINE',
       statusLabel: 'OFFLINE',
       lastUpdatedDisplay: lastDisplay,
-      reason: 'ESP32 đã ngắt kết nối hoặc vừa báo trạng thái OFFLINE.',
+      reason: `Thiết bị ${DEFAULT_DEVICE_ID} đã ngắt kết nối hoặc vừa báo OFFLINE.`,
     };
   }
 
   if (!params.receivedAtMs || now - params.receivedAtMs > threshold) {
     return {
       online: false,
+      status: 'OFFLINE',
       statusLabel: 'OFFLINE',
       lastUpdatedDisplay: lastDisplay,
-      reason: `Mất kết nối quá ${Math.round(threshold / 1000)} giây — ẩn chỉ số cũ để tránh nhầm dữ liệu trực tiếp.`,
+      reason: `Mất kết nối quá ${Math.round(threshold / 1000)} giây — ẩn chỉ số cũ để tránh hiển thị nhầm dữ liệu trực tiếp.`,
     };
   }
 
   return {
     online: true,
+    status: 'ONLINE',
     statusLabel: 'ONLINE',
     lastUpdatedDisplay: lastDisplay,
-    reason: 'Đang nhận tín hiệu thời gian thực từ ESP32 qua Firebase.',
+    reason: `Đang nhận dữ liệu thời gian thực từ ${DEFAULT_DEVICE_ID}.`,
   };
 }
 
 export function resolveEffectiveDispenseState(
   dose: MedicationDose
 ): MedicationDispenseState {
-  if (dose.taken || dose.dispenseState === 'confirmed_taken') {
-    return 'confirmed_taken';
+  if (dose.taken || dose.dispenseState === 'USER_CONFIRMED') {
+    return 'USER_CONFIRMED';
   }
   if (dose.dispenseState) {
     return dose.dispenseState;
   }
-  if (dose.alarmActive) {
-    return 'dispensed';
+  if (dose.alarmActive || dose.irClearedAt || dose.dispensedAt) {
+    return 'DISPENSED';
   }
-  return 'waiting';
+  return 'WAITING';
 }
 
 export function getDispenseStateMeta(dose: MedicationDose): {
   state: MedicationDispenseState;
   label: string;
-  tone: 'neutral' | 'amber' | 'blue' | 'teal' | 'red' | 'green';
+  tone: 'neutral' | 'amber' | 'blue' | 'teal' | 'red' | 'green' | 'orange';
   description: string;
 } {
   const state = resolveEffectiveDispenseState(dose);
   switch (state) {
-    case 'confirmed_taken':
+    case 'USER_CONFIRMED':
       return {
         state,
-        label: DISPENSE_STATE_LABELS.confirmed_taken,
+        label: DISPENSE_STATE_LABELS.USER_CONFIRMED,
         tone: 'green',
         description: dose.takenAt
           ? `Đã xác nhận uống thực tế lúc ${dose.takenAt}`
-          : 'Đã xác nhận uống thực tế (daUong: true)',
+          : 'Người cao tuổi hoặc người chăm sóc đã xác nhận uống thuốc.',
       };
-    case 'dispensed':
+    case 'DISPENSED':
       return {
         state,
-        label: DISPENSE_STATE_LABELS.dispensed,
+        label: DISPENSE_STATE_LABELS.DISPENSED,
         tone: 'teal',
-        description: dose.dispensedAt
-          ? `Khay đã đẩy ra lúc ${dose.dispensedAt} — Chờ người bệnh lấy & xác nhận đã uống`
-          : 'Khay đã đẩy ra — Chưa xác nhận đã uống thuốc',
+        description: dose.irClearedAt
+          ? `Cảm biến hồng ngoại ghi nhận thuốc đã rời khay lúc ${dose.irClearedAt} — Chờ bấm xác nhận đã uống`
+          : dose.dispensedAt
+            ? `Khay đã đẩy ra lúc ${dose.dispensedAt} — Chờ người bệnh lấy & xác nhận đã uống`
+            : 'Thiết bị đã đẩy khay thuốc — Chưa xác nhận đã uống.',
       };
-    case 'dispensing':
+    case 'DISPENSING':
       return {
         state,
-        label: DISPENSE_STATE_LABELS.dispensing,
+        label: DISPENSE_STATE_LABELS.DISPENSING,
         tone: 'blue',
-        description: 'Servo đang quay đẩy khay thuốc và bật đèn/loa nhắc.',
+        description: 'Servo đang đẩy khay thuốc và bật đèn/loa nhắc.',
       };
-    case 'due':
+    case 'MEDICINE_DUE':
       return {
         state,
-        label: DISPENSE_STATE_LABELS.due,
+        label: DISPENSE_STATE_LABELS.MEDICINE_DUE,
         tone: 'amber',
-        description: 'Đã tới giờ uống thuốc theo lịch đã cài.',
+        description: 'Đã đến khung giờ uống thuốc theo lịch.',
       };
-    case 'failed':
+    case 'DISPENSE_FAILED':
       return {
         state,
-        label: DISPENSE_STATE_LABELS.failed,
+        label: DISPENSE_STATE_LABELS.DISPENSE_FAILED,
         tone: 'red',
         description:
           dose.failureReason ||
-          'Cấp phát khay thuốc thất bại — cần người chăm sóc kiểm tra.',
+          'Phát thuốc thất bại — cần người chăm sóc kiểm tra khay hoặc Servo.',
       };
-    case 'waiting':
+    case 'MISSED':
+      return {
+        state,
+        label: DISPENSE_STATE_LABELS.MISSED,
+        tone: 'orange',
+        description:
+          'Đã quá khung giờ uống mà chưa có xác nhận đã uống thuốc — cần người chăm sóc kiểm tra.',
+      };
+    case 'WAITING':
     default:
       return {
-        state: 'waiting',
-        label: DISPENSE_STATE_LABELS.waiting,
+        state: 'WAITING',
+        label: DISPENSE_STATE_LABELS.WAITING,
         tone: 'neutral',
         description: `Chờ đến khung giờ ${dose.time}.`,
       };
   }
 }
 
+/**
+ * Hardware IR detection confirms physical removal/dispense from the tray (`DISPENSED`).
+ * IMPORTANT: It MUST NEVER automatically mark `USER_CONFIRMED` or `taken = true`.
+ */
+export function applyIrDetectionToDoses(
+  doses: MedicationDose[],
+  ir?: IrTraySensors | null,
+  nowHHMM: string = formatClockTime(new Date())
+): MedicationDose[] {
+  if (!ir) return doses;
+  return doses.map((dose) => {
+    const irFlag =
+      dose.trayNumber === 1
+        ? ir.tray1_detected
+        : dose.trayNumber === 2
+          ? ir.tray2_detected
+          : dose.trayNumber === 3
+            ? ir.tray3_detected
+            : ir.tray4_detected;
+
+    if (!irFlag || dose.taken) {
+      return dose;
+    }
+
+    const current = resolveEffectiveDispenseState(dose);
+    if (
+      current === 'WAITING' ||
+      current === 'MEDICINE_DUE' ||
+      current === 'DISPENSING'
+    ) {
+      return {
+        ...dose,
+        dispenseState: 'DISPENSED',
+        alarmActive: false,
+        dispensedAt: dose.dispensedAt || nowHHMM,
+        irClearedAt: dose.irClearedAt || nowHHMM,
+      };
+    }
+    return dose;
+  });
+}
+
+export function evaluateOverdueDoses(
+  doses: MedicationDose[],
+  now: Date = new Date(),
+  graceMinutes = 60
+): MedicationDose[] {
+  const nowMinutes = now.getHours() * 60 + now.getMinutes();
+  return doses.map((dose) => {
+    if (dose.taken) return dose;
+    const current = resolveEffectiveDispenseState(dose);
+    if (current === 'USER_CONFIRMED' || current === 'DISPENSE_FAILED' || current === 'MISSED') {
+      return dose;
+    }
+    const scheduledMinutes = parseTimeToMinutes(dose.time);
+    if (nowMinutes - scheduledMinutes > graceMinutes) {
+      return {
+        ...dose,
+        dispenseState: 'MISSED',
+        alarmActive: false,
+      };
+    }
+    return dose;
+  });
+}
+
+export function resolveFanDriverStatus(params: {
+  mode: FanMode;
+  requestedLevel: PurifierLevel;
+  driverReady?: boolean;
+  actualLevel?: PurifierLevel | null;
+}): {
+  confirmed: boolean;
+  requestedLevel: PurifierLevel;
+  requestedLabel: string;
+  activeLevel: PurifierLevel | null;
+  activeLabel: string;
+  modeLabel: string;
+  statusMessage: string;
+} {
+  const modeLabel = params.mode === 'manual' ? 'THỦ CÔNG' : 'TỰ ĐỘNG';
+  const requestedLabel = FAN_LEVEL_NAMES[params.requestedLevel];
+  const driverReady = Boolean(params.driverReady);
+
+  if (!driverReady) {
+    return {
+      confirmed: false,
+      requestedLevel: params.requestedLevel,
+      requestedLabel,
+      activeLevel: null,
+      activeLabel: 'Chưa xác nhận',
+      modeLabel,
+      statusMessage:
+        params.requestedLevel > 0
+          ? `Yêu cầu mức ${requestedLabel} — chờ xác nhận driver động cơ từ ESP32`
+          : 'Chưa có xác nhận trạng thái từ driver động cơ',
+    };
+  }
+
+  const resolvedActual: PurifierLevel =
+    params.actualLevel !== undefined && params.actualLevel !== null
+      ? params.actualLevel
+      : params.requestedLevel;
+
+  return {
+    confirmed: true,
+    requestedLevel: params.requestedLevel,
+    requestedLabel,
+    activeLevel: resolvedActual,
+    activeLabel: FAN_LEVEL_NAMES[resolvedActual],
+    modeLabel,
+    statusMessage:
+      resolvedActual === 0
+        ? `Driver sẵn sàng · Quạt đang nghỉ (${modeLabel})`
+        : `Driver sẵn sàng · Quạt đang chạy mức ${FAN_LEVEL_NAMES[resolvedActual]} (${modeLabel})`,
+  };
+}
+
 export function evaluateMq135AirQuality(
   mq135Adc: number,
-  aqi?: number
+  aqi?: number,
+  thresholdOverrides?: { baselineAdc?: number; alertThresholdAdc?: number }
 ): {
   label: string;
   tone: HealthTone;
   advice: string;
   recommendedLevel: PurifierLevel;
 } {
+  const baseline = thresholdOverrides?.baselineAdc ?? 1050;
+  const alertAdc = thresholdOverrides?.alertThresholdAdc ?? 1750;
+  const highAdc = Math.max(alertAdc + 700, 2450);
+
   const effectiveAqi =
     typeof aqi === 'number' && aqi > 0
       ? aqi
       : Math.max(10, Math.round((mq135Adc / 4095) * 260));
 
-  if (effectiveAqi <= 50 && mq135Adc <= 1050) {
+  if (mq135Adc <= baseline && effectiveAqi <= 50) {
     return {
       label: 'Tốt (Trong lành)',
       tone: 'safe',
@@ -241,27 +377,26 @@ export function evaluateMq135AirQuality(
       recommendedLevel: 0,
     };
   }
-  if (effectiveAqi <= 100 && mq135Adc <= 1750) {
+  if (mq135Adc <= alertAdc && effectiveAqi <= 100) {
     return {
       label: 'Trung bình (Ô nhiễm nhẹ)',
       tone: 'warning',
-      advice: 'MQ-135 ghi nhận khí/mùi tăng nhẹ — đề xuất quạt Mức 1.',
+      advice: 'MQ-135 ghi nhận khí/mùi tăng nhẹ — đề xuất quạt mức Thấp.',
       recommendedLevel: 1,
     };
   }
-  if (effectiveAqi <= 150 && mq135Adc <= 2450) {
+  if (mq135Adc <= highAdc && effectiveAqi <= 150) {
     return {
       label: 'Kém (Ô nhiễm vừa)',
       tone: 'warning',
-      advice: 'Chất lượng không khí giảm — quạt lọc hoạt động ở Mức 2.',
+      advice: 'Chất lượng không khí giảm — đề xuất quạt mức Trung bình.',
       recommendedLevel: 2,
     };
   }
   return {
     label: 'Ô nhiễm cao (Cảnh báo)',
     tone: 'danger',
-    advice:
-      'MQ-135 vượt ngưỡng cao! Quạt lọc chạy Mức 3 tối đa và nên mở thông gió.',
+    advice: 'MQ-135 vượt ngưỡng cao! Đề xuất quạt mức Cao và mở thông gió phòng.',
     recommendedLevel: 3,
   };
 }
@@ -270,12 +405,16 @@ export function canPerformAdminAction(role?: UserRole | null): boolean {
   return role === 'admin';
 }
 
+export function canPerformCaregiverAction(role?: UserRole | null): boolean {
+  return role === 'admin' || role === 'caregiver' || role === 'doctor' || role === 'relative';
+}
+
 export function getRoleDisplayLabel(role?: UserRole | null): string {
   switch (role) {
     case 'admin':
       return 'Quản trị viên (Admin)';
     case 'caregiver':
-      return 'Người chăm sóc (Caregiver)';
+      return 'Người chăm sóc';
     case 'doctor':
       return 'Bác sĩ theo dõi';
     case 'elderly':
@@ -283,7 +422,7 @@ export function getRoleDisplayLabel(role?: UserRole | null): string {
     case 'relative':
       return 'Người thân';
     default:
-      return 'Khách (Chỉ xem)';
+      return 'Chế độ xem';
   }
 }
 
@@ -292,7 +431,6 @@ export function filterActivityHistory(
   filters: {
     dateKey?: string;
     type?: ActivityEventType | 'all';
-    mode?: DataMode | 'all';
   }
 ): ActivityHistoryEntry[] {
   return entries.filter((entry) => {
@@ -300,9 +438,6 @@ export function filterActivityHistory(
       return false;
     }
     if (filters.type && filters.type !== 'all' && entry.type !== filters.type) {
-      return false;
-    }
-    if (filters.mode && filters.mode !== 'all' && entry.mode !== filters.mode) {
       return false;
     }
     return true;
@@ -318,7 +453,6 @@ export function buildActivityCsvReport(entries: ActivityHistoryEntry[]): string 
   const headers = [
     'Thoi_gian',
     'Ngay',
-    'Che_do',
     'Loai_su_kien',
     'Tom_tat',
     'Chi_tiet',
@@ -330,7 +464,6 @@ export function buildActivityCsvReport(entries: ActivityHistoryEntry[]): string 
     [
       e.timestamp,
       e.dateKey,
-      e.mode,
       e.typeLabel,
       e.summary,
       e.details,
@@ -344,262 +477,30 @@ export function buildActivityCsvReport(entries: ActivityHistoryEntry[]): string 
   return `\uFEFF${[headers.join(','), ...rows].join('\n')}`;
 }
 
-export function createInitialSimulationData(now: Date = new Date()): {
-  environment: EnvironmentReading;
-  purifier: AutoPurifierStatus;
-  doses: MedicationDose[];
-  sensorHistory: EnvironmentHistoryPoint[];
-  alerts: AlertCenterItem[];
-  dispenseHistory: DispenseHistoryEntry[];
-  activityHistory: ActivityHistoryEntry[];
-  fanMode: FanMode;
-  fanLevel: PurifierLevel;
+export function isSensorAnomaly(env: EnvironmentReading): {
+  abnormal: boolean;
+  reason?: string;
 } {
-  const dateKey = formatDateKey(now);
-  const nowClock = formatClockTime(now);
-  const nowIso = now.toISOString();
-
-  const sensorHistory: EnvironmentHistoryPoint[] = [
-    { tOff: -25, temp: 26.8, hum: 58, adc: 690, aqi: 38, lv: 0 },
-    { tOff: -20, temp: 27.1, hum: 60, adc: 820, aqi: 46, lv: 0 },
-    { tOff: -15, temp: 27.5, hum: 62, adc: 1180, aqi: 72, lv: 1 },
-    { tOff: -10, temp: 28.0, hum: 64, adc: 1520, aqi: 96, lv: 1 },
-    { tOff: -5, temp: 27.6, hum: 61, adc: 1120, aqi: 68, lv: 1 },
-    { tOff: 0, temp: 27.2, hum: 59, adc: 920, aqi: 54, lv: 1 },
-  ].map((pt, idx) => {
-    const dt = new Date(now.getTime() + pt.tOff * 60_000);
+  if (env.sensorError) {
+    return { abnormal: true, reason: env.sensorError };
+  }
+  if (env.temperature > 45 || env.temperature < 5) {
     return {
-      id: `sim-pt-${idx}`,
-      timestamp: dt.toISOString(),
-      timeLabel: formatClockTime(dt),
-      temperature: pt.temp,
-      humidity: pt.hum,
-      mq135Adc: pt.adc,
-      aqi: pt.aqi,
-      fanLevel: pt.lv as PurifierLevel,
-      mode: 'SIMULATION',
-      device_id: 'sim-esp32-demo',
-      source: 'simulation',
+      abnormal: true,
+      reason: `Nhiệt độ DHT22 bất thường (${env.temperature.toFixed(1)}°C)`,
     };
-  });
-
-  const latest = sensorHistory[sensorHistory.length - 1];
-  const environment: EnvironmentReading = {
-    device_id: 'sim-esp32-demo',
-    timestamp: nowIso,
-    receivedAtMs: now.getTime(),
-    aqi: latest.aqi,
-    mq135Adc: latest.mq135Adc,
-    mq135Ppm: Math.round(110 + latest.aqi * 2.1),
-    hasDustSensor: false,
-    temperature: latest.temperature,
-    humidity: latest.humidity,
-    fanLevel: 1,
-    fanMode: 'auto',
-    fanSpeed: 'Mức 1 (35%)',
-    sensorError: null,
-    extraSensors: [],
-    source: 'simulation',
-    updatedAt: nowClock,
-  };
-
-  const purifier: AutoPurifierStatus = {
-    on: true,
-    autoMode: true,
-    fanMode: 'auto',
-    level: 1,
-    levelLabel: 'Mức 1 · Công suất nhẹ (Mô phỏng Tự động)',
-    reason: `Chế độ SIMULATION: MQ-135 đo ${latest.mq135Adc} ADC (${latest.aqi} AQI) — quạt lọc chạy Mức 1.`,
-    powerSavingNote: 'Chế độ trình diễn SIMULATION (không ghi đè dữ liệu phần cứng thật).',
-  };
-
-  const doses: MedicationDose[] = [
-    {
-      id: 'sim-tray-1',
-      trayNumber: 1,
-      period: 'Sáng',
-      time: '07:00',
-      medicineName: 'Thuốc Huyết Áp Sáng',
-      quantity: '1 viên',
-      dosageNote: '1 viên sau ăn sáng 15 phút',
-      preMealNote: 'Ăn sáng nhẹ trước khi uống',
-      servoAngle: 0,
-      dispenseState: 'confirmed_taken',
-      taken: true,
-      dispensedAt: '07:00',
-      takenAt: '07:03',
-      alarmActive: false,
-      device_id: 'sim-esp32-demo',
-      timestamp: nowIso,
-      source: 'simulation',
-    },
-    {
-      id: 'sim-tray-2',
-      trayNumber: 2,
-      period: 'Trưa',
-      time: '12:00',
-      medicineName: 'Vitamin B & Bảo vệ tim mạch',
-      quantity: '2 viên',
-      dosageNote: '2 viên với nước ấm',
-      preMealNote: 'Ăn no trước khi uống thuốc',
-      servoAngle: 45,
-      dispenseState: 'dispensed',
-      taken: false,
-      dispensedAt: '12:00',
-      alarmActive: false,
-      device_id: 'sim-esp32-demo',
-      timestamp: nowIso,
-      source: 'simulation',
-    },
-    {
-      id: 'sim-tray-3',
-      trayNumber: 3,
-      period: 'Chiều',
-      time: '17:30',
-      medicineName: 'Thuốc Ổn Định Đường Huyết',
-      quantity: '1 viên',
-      dosageNote: '1 viên trước ăn tối 30 phút',
-      preMealNote: 'Đo đường huyết trước khi uống',
-      servoAngle: 90,
-      dispenseState: 'waiting',
-      taken: false,
-      alarmActive: false,
-      device_id: 'sim-esp32-demo',
-      timestamp: nowIso,
-      source: 'simulation',
-    },
-    {
-      id: 'sim-tray-4',
-      trayNumber: 4,
-      period: 'Tối',
-      time: '20:30',
-      medicineName: 'Thuốc Hoạt Huyết Buổi Tối',
-      quantity: '1 viên',
-      dosageNote: '1 viên trước khi ngủ',
-      preMealNote: 'Uống với nhiều nước ấm',
-      servoAngle: 135,
-      dispenseState: 'waiting',
-      taken: false,
-      alarmActive: false,
-      device_id: 'sim-esp32-demo',
-      timestamp: nowIso,
-      source: 'simulation',
-    },
-  ];
-
-  const alerts: AlertCenterItem[] = [
-    {
-      id: 'sim-alert-1',
-      category: 'med_due',
-      categoryLabel: ALERT_CATEGORY_LABELS.med_due,
-      severity: 'warning',
-      title: 'Đến giờ uống thuốc Khay 2 (Trưa)',
-      message: '[MÔ PHỎNG] Khay 2 đã đẩy ra lúc 12:00 — chờ xác nhận đã uống thuốc.',
-      status: 'new',
-      timestamp: nowClock,
-      dateKey,
-      mode: 'SIMULATION',
-      device_id: 'sim-esp32-demo',
-      source: 'simulation',
-    },
-    {
-      id: 'sim-alert-2',
-      category: 'env_abnormal',
-      categoryLabel: ALERT_CATEGORY_LABELS.env_abnormal,
-      severity: 'info',
-      title: 'MQ-135 tăng nhẹ trong phòng',
-      message: '[MÔ PHỎNG] Tín hiệu MQ-135 đạt 1520 ADC trước đó 10 phút, quạt tự chuyển Mức 1.',
-      status: 'acknowledged',
-      timestamp: sensorHistory[3].timeLabel,
-      dateKey,
-      mode: 'SIMULATION',
-      device_id: 'sim-esp32-demo',
-      source: 'simulation',
-    },
-  ];
-
-  const dispenseHistory: DispenseHistoryEntry[] = [
-    {
-      id: 'sim-disp-1',
-      trayNumber: 1,
-      period: 'Sáng',
-      medicineName: 'Thuốc Huyết Áp Sáng',
-      quantity: '1 viên',
-      state: 'confirmed_taken',
-      detail: 'Đã phát lúc 07:00 và xác nhận uống thực tế lúc 07:03.',
-      timestamp: '07:03',
-      dateKey,
-      mode: 'SIMULATION',
-      device_id: 'sim-esp32-demo',
-      source: 'simulation',
-    },
-    {
-      id: 'sim-disp-2',
-      trayNumber: 2,
-      period: 'Trưa',
-      medicineName: 'Vitamin B & Bảo vệ tim mạch',
-      quantity: '2 viên',
-      state: 'dispensed',
-      detail: 'Servo đã đẩy khay 2 ra lúc 12:00 — chưa xác nhận uống.',
-      timestamp: '12:00',
-      dateKey,
-      mode: 'SIMULATION',
-      device_id: 'sim-esp32-demo',
-      source: 'simulation',
-    },
-  ];
-
-  const activityHistory: ActivityHistoryEntry[] = [
-    {
-      id: 'sim-act-1',
-      type: 'environment',
-      typeLabel: 'Môi trường',
-      summary: `DHT22 ${latest.temperature}°C / ${latest.humidity}% · MQ-135 ${latest.mq135Adc} ADC`,
-      details: 'Gói đo mô phỏng định kỳ (SIMULATION).',
-      severity: 'info',
-      timestamp: nowClock,
-      dateKey,
-      mode: 'SIMULATION',
-      device_id: 'sim-esp32-demo',
-      source: 'simulation',
-    },
-    {
-      id: 'sim-act-2',
-      type: 'fan',
-      typeLabel: 'Tốc độ quạt',
-      summary: 'Quạt lọc tự động chuyển Mức 1',
-      details: 'Điều chỉnh tự động theo tín hiệu MQ-135 (SIMULATION).',
-      severity: 'info',
-      timestamp: sensorHistory[2].timeLabel,
-      dateKey,
-      mode: 'SIMULATION',
-      device_id: 'sim-esp32-demo',
-      source: 'simulation',
-    },
-    {
-      id: 'sim-act-3',
-      type: 'dispense',
-      typeLabel: 'Phát thuốc',
-      summary: 'Khay 2 · Đã phát (Chờ uống)',
-      details: 'Vitamin B & Bảo vệ tim mạch (2 viên) — đẩy khay thành công.',
-      severity: 'warning',
-      timestamp: '12:00',
-      dateKey,
-      mode: 'SIMULATION',
-      device_id: 'sim-esp32-demo',
-      source: 'simulation',
-    },
-  ];
-
-  return {
-    environment,
-    purifier,
-    doses,
-    sensorHistory,
-    alerts,
-    dispenseHistory,
-    activityHistory,
-    fanMode: 'auto',
-    fanLevel: 1,
-  };
+  }
+  if (env.humidity > 95 || env.humidity < 15) {
+    return {
+      abnormal: true,
+      reason: `Độ ẩm DHT22 bất thường (${env.humidity}%)`,
+    };
+  }
+  if ((env.mq135Adc ?? 0) >= 2450) {
+    return {
+      abnormal: true,
+      reason: `Chỉ số khí/mùi MQ-135 tăng cao (${env.mq135Adc} ADC)`,
+    };
+  }
+  return { abnormal: false };
 }

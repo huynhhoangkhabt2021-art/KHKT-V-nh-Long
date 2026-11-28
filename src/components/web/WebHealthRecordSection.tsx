@@ -73,8 +73,8 @@ export function WebHealthRecordSection({
     ? 'bg-slate-800 border-slate-600 text-white placeholder:text-slate-400'
     : 'bg-[#F8FAFC] border-slate-300 text-[#0F172A] placeholder:text-slate-400';
   const sectionBarClass = darkMode
-    ? 'bg-sky-950/60 border-l-4 border-[#0284C7] text-sky-200'
-    : 'bg-[#E6EEF8] border-l-4 border-[#1E4E8C] text-[#1E3A5F]';
+    ? 'bg-sky-950/60 border border-[#0284C7]/50 text-sky-200 rounded-xl'
+    : 'bg-[#E6EEF8] border border-[#1E4E8C]/30 text-[#1E3A5F] rounded-xl';
 
   return (
     <section

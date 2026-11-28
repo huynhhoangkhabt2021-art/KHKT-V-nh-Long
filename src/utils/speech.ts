@@ -1,10 +1,34 @@
+let globalSpeechVolume = 0.85;
+let globalSpeechEnabled = true;
+
+export function setSpeechVolumePercent(percent: number): void {
+  const clamped = Math.max(0, Math.min(100, Number(percent) || 0));
+  globalSpeechVolume = clamped / 100;
+}
+
+export function setSpeechAlertsEnabled(enabled: boolean): void {
+  globalSpeechEnabled = Boolean(enabled);
+  if (!globalSpeechEnabled) {
+    stopSpeaking();
+  }
+}
+
+export function getSpeechVolumeScalar(): number {
+  return globalSpeechEnabled ? globalSpeechVolume : 0;
+}
+
 export function speakVietnamese(
   text: string,
   options?: {
+    volume?: number;
     onStart?: () => void;
     onEnd?: () => void;
   }
 ): boolean {
+  if (!globalSpeechEnabled && options?.volume === undefined) {
+    options?.onEnd?.();
+    return false;
+  }
   if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
     options?.onEnd?.();
     return false;
@@ -16,6 +40,10 @@ export function speakVietnamese(
     utterance.lang = 'vi-VN';
     utterance.rate = 0.92;
     utterance.pitch = 1;
+    utterance.volume = Math.max(
+      0,
+      Math.min(1, options?.volume ?? globalSpeechVolume)
+    );
 
     const voices = window.speechSynthesis.getVoices();
     const viVoice = voices.find((v) => v.lang.toLowerCase().startsWith('vi'));

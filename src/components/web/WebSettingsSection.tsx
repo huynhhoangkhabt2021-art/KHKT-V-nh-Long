@@ -1,237 +1,116 @@
 import {
-  Check,
-  Code2,
-  Copy,
+  Activity,
+  Bell,
+  CheckCircle2,
   Cpu,
+  Fan,
+  FileWarning,
   Lock,
   Minus,
   Moon,
+  PhoneCall,
   Plus,
-  Radio,
-  Settings,
-  ShieldCheck,
+  RefreshCw,
+  Save,
+  Sliders,
   Sun,
   Type,
-  Usb,
+  Volume2,
+  Wifi,
 } from 'lucide-react';
-import { useState } from 'react';
-import type { DataMode, SmartHealthState, UserRole } from '../../types/health';
-import { canPerformAdminAction, getRoleDisplayLabel } from '../../utils/telemetryModeLogic';
+import { useEffect, useState } from 'react';
+import type {
+  AdminHardwareConfig,
+  DeviceConnectionStatus,
+  GeneralAppSettings,
+  PurifierLevel,
+  SosContact,
+  SyncStatusState,
+  UserRole,
+} from '../../types/health';
+import {
+  canPerformAdminAction,
+  DEFAULT_DEVICE_ID,
+  FAN_LEVEL_NAMES,
+} from '../../utils/telemetryModeLogic';
 
 interface WebSettingsSectionProps {
-  state: SmartHealthState;
+  mode: 'general' | 'advanced';
   darkMode: boolean;
-  dataMode: DataMode;
   userRole?: UserRole | null;
-  onToggleDarkMode: () => void;
   fontSize: number;
+  generalSettings: GeneralAppSettings;
+  adminHardwareConfig: AdminHardwareConfig;
+  sosContacts: SosContact[];
+  deviceStatus: DeviceConnectionStatus;
+  syncStatus: SyncStatusState;
+  onToggleDarkMode: () => void;
   onChangeFontSize: (nextSize: number) => void;
-  onSendEsp32Packet: (packet: {
-    mq135Aqi: number;
-    mq135Adc?: number;
-    mq135Ppm: number;
-    temperature: number;
-    humidity: number;
-    fanSpeed?: number;
-    source?: 'esp32-http' | 'esp32-serial' | 'firebase-rtdb';
-  }) => Promise<void>;
-  onIrClearedByTrayNumber: (trayNumber: 1 | 2 | 3 | 4) => Promise<void>;
-  onAckCommands: () => Promise<void>;
-}
-
-interface SerialPortLike {
-  open: (opts: { baudRate: number }) => Promise<void>;
-  readable: ReadableStream<Uint8Array> | null;
+  onSaveGeneralSettings: (next: GeneralAppSettings) => Promise<void>;
+  onSaveSosContacts: (contacts: SosContact[]) => Promise<void>;
+  onSaveAdminHardwareConfig: (
+    next: AdminHardwareConfig,
+    commandAction?: {
+      type:
+        | 'SYNC_CONFIG'
+        | 'CHECK_SENSORS'
+        | 'MOTOR_TEST'
+        | 'CALIBRATE_SERVO'
+        | 'CLEAR_ERRORS';
+      motorLevel?: PurifierLevel;
+      wifiPassword?: string;
+    }
+  ) => Promise<void>;
+  onOpenAuth?: () => void;
 }
 
 export function WebSettingsSection({
-  state,
+  mode,
   darkMode,
-  dataMode,
   userRole,
-  onToggleDarkMode,
   fontSize,
+  generalSettings,
+  adminHardwareConfig,
+  sosContacts,
+  deviceStatus,
+  syncStatus,
+  onToggleDarkMode,
   onChangeFontSize,
-  onSendEsp32Packet,
-  onIrClearedByTrayNumber,
-  onAckCommands,
+  onSaveGeneralSettings,
+  onSaveSosContacts,
+  onSaveAdminHardwareConfig,
+  onOpenAuth,
 }: WebSettingsSectionProps) {
-  const [copiedEndpoint, setCopiedEndpoint] = useState(false);
-  const [copiedCode, setCopiedCode] = useState(false);
-  const [showSketch, setShowSketch] = useState(true);
-  const [notice, setNotice] = useState<string | null>(null);
-  const [testingEsp32, setTestingEsp32] = useState(false);
-  const [serialStatus, setSerialStatus] = useState<string | null>(null);
-
   const isAdmin = canPerformAdminAction(userRole);
 
-  const baseUrl =
-    typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000';
-  const firebaseRtdbBase =
-    'https://smart-healthcare-32501-default-rtdb.asia-southeast1.firebasedatabase.app';
-  const telemetryEndpoint = `${firebaseRtdbBase}/sensors.json`;
-  const pillBoxEndpoint = `${firebaseRtdbBase}/pillBox.json`;
-  const commandsEndpoint = `${firebaseRtdbBase}/commands/fan.json`;
-  const alertsEndpoint = `${firebaseRtdbBase}/alerts.json`;
+  // General Settings local form state
+  const [volume, setVolume] = useState(generalSettings.volume);
+  const [soundAlerts, setSoundAlerts] = useState(generalSettings.soundAlertsEnabled);
+  const [browserNotify, setBrowserNotify] = useState(
+    generalSettings.browserNotificationsEnabled
+  );
+  const [newContactName, setNewContactName] = useState('');
+  const [newContactRelation, setNewContactRelation] = useState('Người thân');
+  const [newContactPhone, setNewContactPhone] = useState('');
+  const [savingGeneral, setSavingGeneral] = useState(false);
 
-  const arduinoSketch = `// ESP32 SMART HEALTHCARE: Unified Schema (device_id, timestamp, source) + MQ-135 (ADC) + DHT22 + 3-Level Fan + 4 Servo Trays
-#include <WiFi.h>
-#include <HTTPClient.h>
-#include <DHT.h>
-#include <ESP32Servo.h>
+  // Advanced Admin Settings local form state
+  const [hwDraft, setHwDraft] = useState<AdminHardwareConfig>(adminHardwareConfig);
+  const [wifiPasswordDraft, setWifiPasswordDraft] = useState('');
+  const [busyHardware, setBusyHardware] = useState(false);
 
-const char* WIFI_SSID = "TEN_WIFI_NHA_BAN";
-const char* WIFI_PASS = "MAT_KHAU_WIFI";
-const char* DEVICE_ID = "esp32-smart-health-01";
-const char* RTDB_BASE = "${firebaseRtdbBase}";
+  const [notice, setNotice] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-#define DHTPIN 4
-#define DHTTYPE DHT22
-#define MQ135_PIN 34
-#define PURIFIER_PWM_PIN 25
-#define LED_ALERT_PIN 26
-#define AUDIO_TRIGGER_PIN 33
+  useEffect(() => {
+    setVolume(generalSettings.volume);
+    setSoundAlerts(generalSettings.soundAlertsEnabled);
+    setBrowserNotify(generalSettings.browserNotificationsEnabled);
+  }, [generalSettings]);
 
-const int SERVO_PINS[4] = {13, 12, 14, 27};
-const int IR_OBSTACLE_PINS[4] = {16, 17, 18, 19};
-
-DHT dht(DHTPIN, DHTTYPE);
-Servo trayServos[4];
-
-void setup() {
-  Serial.begin(115200);
-  dht.begin();
-  pinMode(PURIFIER_PWM_PIN, OUTPUT);
-  pinMode(LED_ALERT_PIN, OUTPUT);
-  pinMode(AUDIO_TRIGGER_PIN, OUTPUT);
-  for (int i = 0; i < 4; i++) {
-    trayServos[i].attach(SERVO_PINS[i]);
-    trayServos[i].write(0);
-    pinMode(IR_OBSTACLE_PINS[i], INPUT);
-  }
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
-  while (WiFi.status() != WL_CONNECTED) delay(500);
-}
-
-void loop() {
-  float temp = dht.readTemperature();
-  float hum = dht.readHumidity();
-  int mq135Adc = analogRead(MQ135_PIN); // 0..4095 (Không gán nhầm làm PM2.5)
-  int aqi = constrain(map(mq135Adc, 300, 3200, 15, 220), 10, 400);
-
-  // Mức quạt tự động 0 / 1 / 2 / 3 (hoặc đọc /commands/fan.json nếu Admin bật Manual)
-  int fanLevel = 0;
-  if (aqi > 150) fanLevel = 3;
-  else if (aqi > 100) fanLevel = 2;
-  else if (aqi > 50) fanLevel = 1;
-  int pwmDuty = fanLevel == 0 ? 0 : fanLevel == 1 ? 90 : fanLevel == 2 ? 170 : 255;
-  analogWrite(PURIFIER_PWM_PIN, pwmDuty);
-
-  if (WiFi.status() == WL_CONNECTED && !isnan(temp) && !isnan(hum)) {
-    HTTPClient http;
-    http.begin(String(RTDB_BASE) + "/sensors.json");
-    http.addHeader("Content-Type", "application/json");
-    String payload = "{\\"device_id\\":\\"" + String(DEVICE_ID) +
-      "\\",\\"source\\":\\"esp32-rtdb\\",\\"online\\":true,\\"hasDustSensor\\":false," +
-      "\\"temperature\\":" + String(temp, 1) +
-      ",\\"humidity\\":" + String((int)hum) +
-      ",\\"mq135Adc\\":" + String(mq135Adc) +
-      ",\\"aqi\\":" + String(aqi) +
-      ",\\"fanMode\\":\\"auto\\",\\"fanLevel\\":" + String(fanLevel) +
-      ",\\"timestamp\\":\\"\\"}"; // Gửi ISO timestamp từ NTP hoặc epoch ms
-    http.PUT(payload);
-    http.end();
-  }
-  delay(5000);
-}`;
-
-  const handleCopy = async (text: string, which: 'endpoint' | 'code') => {
-    try {
-      await navigator.clipboard.writeText(text);
-      if (which === 'endpoint') {
-        setCopiedEndpoint(true);
-        window.setTimeout(() => setCopiedEndpoint(false), 2000);
-      } else {
-        setCopiedCode(true);
-        window.setTimeout(() => setCopiedCode(false), 2000);
-      }
-    } catch {
-      setNotice('Không thể tự sao chép, vui lòng bôi đen sao chép thủ công.');
-    }
-  };
-
-  const handleConnectUsbSerial = async () => {
-    const nav = navigator as Navigator & {
-      serial?: { requestPort: () => Promise<SerialPortLike> };
-    };
-    if (!nav.serial) {
-      setSerialStatus(
-        'Trình duyệt hiện tại chưa hỗ trợ Web Serial USB. Bạn có thể dùng kết nối Wi-Fi HTTPS tới Firebase hoặc /api/esp32/telemetry.'
-      );
-      return;
-    }
-    try {
-      const port = await nav.serial.requestPort();
-      await port.open({ baudRate: 115200 });
-      setSerialStatus('Đã kết nối cổng USB Serial ESP32 (115200 baud). Đang chờ dòng JSON...');
-      if (port.readable) {
-        const reader = port.readable.getReader();
-        const decoder = new TextDecoder();
-        let buffer = '';
-        while (true) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          const lines = buffer.split('\n');
-          buffer = lines.pop() || '';
-          for (const line of lines) {
-            try {
-              const parsed = JSON.parse(line.trim());
-              if (parsed.temperature !== undefined || parsed.mq135Adc !== undefined) {
-                await onSendEsp32Packet({
-                  mq135Aqi: Number(parsed.mq135Aqi ?? parsed.aqi ?? 35),
-                  mq135Adc: parsed.mq135Adc !== undefined ? Number(parsed.mq135Adc) : undefined,
-                  mq135Ppm: Number(parsed.mq135Ppm ?? 170),
-                  temperature: Number(parsed.temperature ?? 26.5),
-                  humidity: Number(parsed.humidity ?? 58),
-                  source: 'esp32-serial',
-                });
-              }
-            } catch {
-              // ignore non-JSON debug lines
-            }
-          }
-        }
-      }
-    } catch {
-      setSerialStatus('Đã hủy chọn cổng USB Serial hoặc thiết bị chưa cắm vào máy.');
-    }
-  };
-
-  const handleSimTest = async (
-    aqi: number,
-    adc: number,
-    ppm: number,
-    fanSpeed: number,
-    label: string
-  ) => {
-    if (dataMode !== 'SIMULATION') return;
-    setTestingEsp32(true);
-    try {
-      await onSendEsp32Packet({
-        mq135Aqi: aqi,
-        mq135Adc: adc,
-        mq135Ppm: ppm,
-        temperature: 27.2,
-        humidity: 60,
-        fanSpeed,
-        source: 'firebase-rtdb',
-      });
-      setNotice(label);
-    } finally {
-      setTestingEsp32(false);
-    }
-  };
+  useEffect(() => {
+    setHwDraft(adminHardwareConfig);
+  }, [adminHardwareConfig]);
 
   const cardSurface = darkMode
     ? 'bg-slate-900 border-slate-700 text-white'
@@ -239,23 +118,177 @@ void loop() {
   const subSurface = darkMode
     ? 'bg-slate-800 border-slate-700 text-slate-100'
     : 'bg-[#F8FAFC] border-slate-200 text-[#0F172A]';
+  const inputSurface = darkMode
+    ? 'bg-slate-950 border-slate-600 text-white'
+    : 'bg-white border-slate-300 text-[#0F172A]';
+
+  const handleSaveGeneral = async () => {
+    setSavingGeneral(true);
+    setErrorMsg(null);
+    try {
+      let nextNotify = browserNotify;
+      if (
+        nextNotify &&
+        typeof window !== 'undefined' &&
+        'Notification' in window &&
+        window.Notification.permission === 'default'
+      ) {
+        const perm = await window.Notification.requestPermission();
+        if (perm !== 'granted') {
+          nextNotify = false;
+          setBrowserNotify(false);
+        }
+      }
+      await onSaveGeneralSettings({
+        volume,
+        soundAlertsEnabled: soundAlerts,
+        browserNotificationsEnabled: nextNotify,
+      });
+      setNotice('Đã lưu cài đặt thông thường (Âm lượng, thông báo & hiển thị).');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Không thể lưu cài đặt.');
+    } finally {
+      setSavingGeneral(false);
+    }
+  };
+
+  const handleAddSosContact = async () => {
+    const cleanPhone = newContactPhone.trim();
+    const cleanName = newContactName.trim();
+    if (!cleanName || !cleanPhone) {
+      setErrorMsg('Vui lòng nhập đầy đủ Tên và Số điện thoại người thân.');
+      return;
+    }
+    setErrorMsg(null);
+    setSavingGeneral(true);
+    try {
+      const next: SosContact[] = [
+        ...sosContacts,
+        {
+          id: `sos-${Date.now()}`,
+          name: cleanName,
+          relationship: newContactRelation.trim() || 'Người thân',
+          phone: cleanPhone,
+          priority: sosContacts.length + 1,
+        },
+      ];
+      await onSaveSosContacts(next);
+      setNewContactName('');
+      setNewContactPhone('');
+      setNotice(`Đã thêm số liên hệ khẩn cấp: ${cleanName} (${cleanPhone}).`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Không thể lưu số SOS.');
+    } finally {
+      setSavingGeneral(false);
+    }
+  };
+
+  const handleRemoveSosContact = async (id: string) => {
+    setSavingGeneral(true);
+    try {
+      await onSaveSosContacts(sosContacts.filter((c) => c.id !== id));
+      setNotice('Đã xóa số điện thoại khỏi danh sách SOS.');
+    } finally {
+      setSavingGeneral(false);
+    }
+  };
+
+  const handleAdminCommand = async (
+    actionType:
+      | 'SYNC_CONFIG'
+      | 'CHECK_SENSORS'
+      | 'MOTOR_TEST'
+      | 'CALIBRATE_SERVO'
+      | 'CLEAR_ERRORS',
+    motorLevel?: PurifierLevel
+  ) => {
+    if (!isAdmin || busyHardware) return;
+    setBusyHardware(true);
+    setErrorMsg(null);
+    try {
+      const nowTime = new Date().toLocaleTimeString('vi-VN', {
+        hour: '2-digit',
+        minute: '2-digit',
+      });
+      let updated: AdminHardwareConfig = { ...hwDraft, deviceId: DEFAULT_DEVICE_ID };
+      if (actionType === 'CHECK_SENSORS') {
+        updated = {
+          ...updated,
+          lastSensorCheckAt: nowTime,
+          lastSensorCheckResult:
+            deviceStatus === 'ONLINE'
+              ? 'Đã gửi yêu cầu kiểm tra DHT22, MQ-135 & IR tới thiết bị.'
+              : 'Đã xếp hàng lệnh kiểm tra — thiết bị sẽ chạy ngay khi ONLINE.',
+        };
+      } else if (actionType === 'MOTOR_TEST' && motorLevel !== undefined) {
+        updated = {
+          ...updated,
+          lastMotorTestLevel: motorLevel,
+          lastMotorTestAt: nowTime,
+        };
+      } else if (actionType === 'CLEAR_ERRORS') {
+        updated = {
+          ...updated,
+          errorLogs: [],
+        };
+      }
+
+      await onSaveAdminHardwareConfig(updated, {
+        type: actionType,
+        motorLevel,
+        ...(wifiPasswordDraft.trim() ? { wifiPassword: wifiPasswordDraft.trim() } : {}),
+      });
+      setWifiPasswordDraft('');
+      setNotice(
+        actionType === 'CHECK_SENSORS'
+          ? 'Đã gửi lệnh kiểm tra cảm biến tới SMART_HEALTHCARE_01.'
+          : actionType === 'MOTOR_TEST'
+            ? `Đã gửi lệnh kiểm tra động cơ quạt (${FAN_LEVEL_NAMES[motorLevel ?? 0]}) qua Firebase.`
+            : actionType === 'CALIBRATE_SERVO'
+              ? 'Đã đồng bộ góc hiệu chỉnh Servo 4 khay lên Firebase.'
+              : actionType === 'CLEAR_ERRORS'
+                ? 'Đã xóa nhật ký lỗi phần cứng.'
+                : 'Đã đồng bộ cấu hình phần cứng lên Firebase.'
+      );
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : 'Không thể đồng bộ cấu hình Admin.'
+      );
+    } finally {
+      setBusyHardware(false);
+    }
+  };
+
+  if (mode === 'advanced' && !isAdmin) {
+    return (
+      <section
+        aria-label="Cài đặt nâng cao chỉ dành cho Quản trị viên"
+        className={`rounded-[24px] border p-8 text-center flex flex-col items-center gap-4 ${cardSurface}`}
+      >
+        <span className="w-14 h-14 rounded-2xl bg-[#FFFBEB] text-[#B45309] flex items-center justify-center">
+          <Lock className="w-7 h-7" aria-hidden="true" />
+        </span>
+        <h2 className="text-[1.4rem] font-extrabold">
+          Cài đặt nâng cao (Chỉ Quản trị viên)
+        </h2>
+        <p className="text-[0.96rem] opacity-85 max-w-[52ch]">
+          Khu vực cấu hình Wi-Fi, kiểm tra cảm biến, hiệu chỉnh Servo và kiểm tra động cơ của thiết bị {DEFAULT_DEVICE_ID} chỉ dành cho tài khoản Quản trị viên (Admin).
+        </p>
+        {onOpenAuth && (
+          <button
+            type="button"
+            onClick={onOpenAuth}
+            className="min-h-[46px] px-5 py-2.5 rounded-xl bg-[#0D9488] hover:bg-[#0F766E] text-white font-extrabold text-[0.94rem]"
+          >
+            Đăng nhập Quản trị viên (Admin)
+          </button>
+        )}
+      </section>
+    );
+  }
 
   return (
-    <section
-      id="cai-dat"
-      aria-label="Cài đặt hệ thống & Phần cứng ESP32"
-      className="max-w-7xl mx-auto px-4 sm:px-6 py-10 flex flex-col gap-6"
-    >
-      <div>
-        <p className="text-[0.9rem] font-bold text-[#0D9488] flex items-center gap-1.5">
-          <Settings className="w-4 h-4 shrink-0" aria-hidden="true" />
-          <span>Tùy chỉnh hiển thị, Phân quyền RBAC &amp; Schema kết nối ESP32</span>
-        </p>
-        <h2 className="text-[1.85rem] font-extrabold tracking-tight">
-          Cài đặt hệ thống
-        </h2>
-      </div>
-
+    <div className="flex flex-col gap-6">
       {notice && (
         <div
           role="status"
@@ -264,254 +297,532 @@ void loop() {
           {notice}
         </div>
       )}
+      {errorMsg && (
+        <div
+          role="alert"
+          className="rounded-2xl bg-[#FEF2F2] border border-red-300 px-5 py-3.5 text-[0.95rem] font-bold text-[#991B1B]"
+        >
+          {errorMsg}
+        </div>
+      )}
 
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        {/* Left: Accessibility, RBAC Info & Isolated Simulation Panel */}
-        <div className="lg:col-span-5 flex flex-col gap-5">
-          <div className={`rounded-[22px] p-6 border shadow-sm flex flex-col gap-4 ${cardSurface}`}>
-            <div className="flex items-center gap-2 font-extrabold text-[1.08rem]">
-              <Type className="w-5 h-5 text-[#0D9488] shrink-0" aria-hidden="true" />
-              <span>Cỡ chữ hiển thị toàn trang ({fontSize}px)</span>
-            </div>
-            <div className="grid grid-cols-3 gap-2.5">
-              <button
-                type="button"
-                onClick={() => onChangeFontSize(Math.max(15, fontSize - 2))}
-                className={`min-h-[44px] rounded-xl border font-bold text-[0.9rem] flex items-center justify-center gap-1 ${subSurface}`}
-              >
-                <Minus className="w-4 h-4 shrink-0" aria-hidden="true" />
-                <span>Nhỏ hơn</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => onChangeFontSize(16)}
-                className="min-h-[44px] rounded-xl bg-[#F0FDFA] hover:bg-[#CCFBF1] text-[#0F766E] font-bold text-[0.9rem]"
-              >
-                Chuẩn web
-              </button>
-              <button
-                type="button"
-                onClick={() => onChangeFontSize(Math.min(22, fontSize + 2))}
-                className="min-h-[44px] rounded-xl bg-[#0D9488] hover:bg-[#0F766E] text-white font-bold text-[0.9rem] flex items-center justify-center gap-1"
-              >
-                <Plus className="w-4 h-4 shrink-0" aria-hidden="true" />
-                <span>Lớn hơn</span>
-              </button>
+      {mode === 'general' ? (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
+          {/* Card 1: Volume, Notifications & Display */}
+          <section
+            aria-label="Âm lượng, cỡ chữ và thông báo"
+            className={`rounded-[24px] p-6 border shadow-sm flex flex-col gap-5 ${cardSurface}`}
+          >
+            <div>
+              <h2 className="text-[1.3rem] font-extrabold">
+                Cài đặt thông thường
+              </h2>
+              <p className="text-[0.88rem] opacity-75">
+                Tùy chỉnh âm lượng đọc nhắc, kích thước chữ, giao diện Sáng/Tối và thông báo.
+              </p>
             </div>
 
-            <div className="pt-3 border-t border-slate-200/70 flex items-center justify-between gap-3">
-              <div>
-                <p className="font-bold text-[1rem]">Chế độ màu giao diện</p>
-                <p className="text-[0.86rem] opacity-75">
-                  Chuyển đổi Sáng / Tối độ tương phản cao cho người cao tuổi
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={onToggleDarkMode}
-                className={`min-h-[44px] px-4 rounded-xl border font-bold text-[0.9rem] flex items-center gap-2 whitespace-nowrap ${subSurface}`}
-              >
-                {darkMode ? (
-                  <>
-                    <Sun className="w-4 h-4 text-amber-400 shrink-0" aria-hidden="true" />
-                    <span>Giao diện Sáng</span>
-                  </>
-                ) : (
-                  <>
-                    <Moon className="w-4 h-4 text-[#0056B3] shrink-0" aria-hidden="true" />
-                    <span>Giao diện Tối</span>
-                  </>
-                )}
-              </button>
-            </div>
-          </div>
-
-          {/* RBAC & Security Posture Card */}
-          <div className={`rounded-[22px] p-6 border shadow-sm flex flex-col gap-3 ${cardSurface}`}>
-            <div className="flex items-center gap-2 font-extrabold text-[1.06rem] text-[#0D9488]">
-              <ShieldCheck className="w-5 h-5 shrink-0" aria-hidden="true" />
-              <span>Phân quyền &amp; Bảo mật Firebase</span>
-            </div>
-            <p className="text-[0.9rem]">
-              Vai trò hiện tại: <strong>{getRoleDisplayLabel(userRole)}</strong>
-            </p>
-            <ul className="text-[0.85rem] space-y-1.5 opacity-90 list-disc pl-5">
-              <li>
-                <strong>Admin:</strong> Thêm/sửa/xóa lịch thuốc, đẩy khay, chuyển chế độ quạt Tự động/Thủ công (Mức 1–3).
-              </li>
-              <li>
-                <strong>Người chăm sóc (Caregiver):</strong> Theo dõi dashboard, xác nhận đã uống thuốc, xử lý cảnh báo, xuất báo cáo CSV.
-              </li>
-              <li>
-                <strong>Bảo mật:</strong> Frontend tuyệt đối không chứa Firebase Admin SDK key; sử dụng Firebase Security Rules theo từng nhánh.
-              </li>
-            </ul>
-          </div>
-
-          {/* Hardware Simulation Panel (Strictly Isolated) */}
-          <div className={`rounded-[22px] p-6 border shadow-sm flex flex-col gap-3.5 ${cardSurface}`}>
-            <div className="flex items-center gap-2 font-extrabold text-[1.06rem] text-[#0D9488]">
-              <Radio className="w-5 h-5 shrink-0" aria-hidden="true" />
-              <span>Kiểm thử mô phỏng (Chỉ chạy ở chế độ SIMULATION)</span>
-            </div>
-
-            {dataMode === 'REAL' ? (
-              <div className="rounded-xl border border-amber-300 bg-[#FFFBEB] dark:bg-amber-950/40 px-3.5 py-3 text-[0.86rem] font-semibold text-[#92400E] dark:text-amber-200 flex items-start gap-2">
-                <Lock className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
-                <span>
-                  Đang ở chế độ <strong>REAL</strong> — hệ thống khóa tính năng ghi gói mô phỏng để không bao giờ trộn hoặc ghi đè dữ liệu phần cứng ESP32 thật.
+            {/* Volume */}
+            <div className={`rounded-2xl border p-4 flex flex-col gap-3 ${subSurface}`}>
+              <div className="flex items-center justify-between gap-2">
+                <label
+                  htmlFor="setting-volume"
+                  className="font-extrabold text-[0.98rem] flex items-center gap-2"
+                >
+                  <Volume2 className="w-5 h-5 text-[#0D9488]" aria-hidden="true" />
+                  <span>Âm lượng giọng đọc &amp; nhắc thuốc</span>
+                </label>
+                <span className="font-extrabold text-[1rem] tabular-nums text-[#0D9488]">
+                  {volume}%
                 </span>
               </div>
-            ) : (
-              <>
-                <p className="text-[0.88rem] opacity-80">
-                  Mô phỏng gói tin MQ-135 &amp; cảm biến hồng ngoại ngay trong vùng SIMULATION tách biệt:
-                </p>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                  <button
-                    type="button"
-                    disabled={testingEsp32}
-                    onClick={() =>
-                      void handleSimTest(
-                        28,
-                        640,
-                        160,
-                        0,
-                        'Đã cập nhật gói mô phỏng Khí sạch (640 ADC · Quạt tắt).'
-                      )
-                    }
-                    className="min-h-[44px] rounded-xl bg-[#16A34A] hover:bg-[#15803D] text-white font-bold text-[0.86rem] px-3"
-                  >
-                    Mô phỏng: Khí sạch (640 ADC)
-                  </button>
-                  <button
-                    type="button"
-                    disabled={testingEsp32}
-                    onClick={() =>
-                      void handleSimTest(
-                        175,
-                        2850,
-                        480,
-                        100,
-                        'Đã cập nhật gói mô phỏng Ô nhiễm cao (2850 ADC · Quạt Mức 3).'
-                      )
-                    }
-                    className="min-h-[44px] rounded-xl bg-[#DC2626] hover:bg-[#B91C1C] text-white font-bold text-[0.86rem] px-3"
-                  >
-                    Mô phỏng: Ô nhiễm cao (2850 ADC)
-                  </button>
-                </div>
+              <input
+                id="setting-volume"
+                type="range"
+                min={0}
+                max={100}
+                step={5}
+                value={volume}
+                onChange={(e) => setVolume(Number(e.target.value))}
+                className="w-full accent-[#0D9488]"
+              />
+              <label className="flex items-center gap-2.5 text-[0.92rem] font-semibold cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={soundAlerts}
+                  onChange={(e) => setSoundAlerts(e.target.checked)}
+                  className="w-5 h-5 accent-[#0D9488]"
+                />
+                <span>Bật âm thanh nhắc khi đến giờ uống thuốc / có cảnh báo</span>
+              </label>
+            </div>
 
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-slate-200/70">
-                  {([1, 2, 3, 4] as const).map((trayNum) => (
+            {/* Font size */}
+            <div className={`rounded-2xl border p-4 flex flex-col gap-3 ${subSurface}`}>
+              <div className="flex items-center gap-2 font-extrabold text-[0.98rem]">
+                <Type className="w-5 h-5 text-[#0D9488] shrink-0" aria-hidden="true" />
+                <span>Kích thước chữ ({fontSize}px)</span>
+              </div>
+              <div className="grid grid-cols-3 gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => onChangeFontSize(Math.max(15, fontSize - 2))}
+                  className={`min-h-[44px] rounded-xl border font-bold text-[0.9rem] flex items-center justify-center gap-1 ${inputSurface}`}
+                >
+                  <Minus className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  <span>Nhỏ hơn</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onChangeFontSize(16)}
+                  className="min-h-[44px] rounded-xl bg-[#F0FDFA] hover:bg-[#CCFBF1] text-[#0F766E] font-bold text-[0.9rem]"
+                >
+                  Cỡ chuẩn
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onChangeFontSize(Math.min(22, fontSize + 2))}
+                  className="min-h-[44px] rounded-xl bg-[#0D9488] hover:bg-[#0F766E] text-white font-bold text-[0.9rem] flex items-center justify-center gap-1"
+                >
+                  <Plus className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  <span>Chữ lớn</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Browser Notifications & Light/Dark */}
+            <div className={`rounded-2xl border p-4 flex flex-col gap-3 ${subSurface}`}>
+              <label className="flex items-center gap-2.5 text-[0.94rem] font-bold cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={browserNotify}
+                  onChange={(e) => setBrowserNotify(e.target.checked)}
+                  className="w-5 h-5 accent-[#0D9488]"
+                />
+                <Bell className="w-4 h-4 text-[#0D9488] shrink-0" aria-hidden="true" />
+                <span>Bật thông báo trình duyệt khi có cảnh báo mới</span>
+              </label>
+
+              <div className="pt-2 border-t border-slate-200/70 flex items-center justify-between gap-3">
+                <span className="font-bold text-[0.94rem]">Màu giao diện</span>
+                <button
+                  type="button"
+                  onClick={onToggleDarkMode}
+                  className={`min-h-[44px] px-4 rounded-xl border font-bold text-[0.9rem] flex items-center gap-2 whitespace-nowrap ${inputSurface}`}
+                >
+                  {darkMode ? (
+                    <>
+                      <Sun className="w-4 h-4 text-amber-400 shrink-0" aria-hidden="true" />
+                      <span>Giao diện Sáng</span>
+                    </>
+                  ) : (
+                    <>
+                      <Moon className="w-4 h-4 text-[#0056B3] shrink-0" aria-hidden="true" />
+                      <span>Giao diện Tối</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => void handleSaveGeneral()}
+              disabled={savingGeneral}
+              className="min-h-[48px] rounded-xl bg-[#0D9488] hover:bg-[#0F766E] disabled:opacity-60 text-white font-extrabold text-[0.96rem] flex items-center justify-center gap-2"
+            >
+              <Save className="w-5 h-5 shrink-0" aria-hidden="true" />
+              <span>{savingGeneral ? 'Đang lưu...' : 'Lưu cài đặt thông thường'}</span>
+            </button>
+          </section>
+
+          {/* Card 2: Relatives SOS Phone Numbers */}
+          <section
+            aria-label="Số điện thoại người thân SOS"
+            className={`rounded-[24px] p-6 border shadow-sm flex flex-col gap-4 ${cardSurface}`}
+          >
+            <div className="flex items-center gap-2 font-extrabold text-[1.2rem] text-[#DC2626]">
+              <PhoneCall className="w-5 h-5 shrink-0" aria-hidden="true" />
+              <span>Số điện thoại người thân (SOS)</span>
+            </div>
+            <p className="text-[0.88rem] opacity-80">
+              Các số dưới đây dùng cho nút Cấp cứu SOS và gửi cảnh báo sức khỏe khẩn cấp cho gia đình.
+            </p>
+
+            {sosContacts.length === 0 ? (
+              <p className={`rounded-xl border p-4 text-[0.92rem] opacity-80 ${subSurface}`}>
+                Chưa có số điện thoại người thân nào được thêm.
+              </p>
+            ) : (
+              <ul className="flex flex-col gap-2.5">
+                {sosContacts.map((c) => (
+                  <li
+                    key={c.id}
+                    className={`rounded-xl border px-4 py-3 flex items-center justify-between gap-3 ${subSurface}`}
+                  >
+                    <div>
+                      <p className="font-extrabold text-[0.96rem]">
+                        {c.name} ({c.relationship})
+                      </p>
+                      <p className="text-[0.9rem] font-bold text-[#0D9488] tabular-nums">
+                        {c.phone}
+                      </p>
+                    </div>
                     <button
-                      key={trayNum}
                       type="button"
-                      onClick={() => void onIrClearedByTrayNumber(trayNum)}
-                      className={`min-h-[40px] rounded-xl border text-[0.82rem] font-bold px-2 ${subSurface}`}
+                      onClick={() => void handleRemoveSosContact(c.id)}
+                      disabled={savingGeneral}
+                      className="min-h-[40px] px-3 rounded-xl border border-red-200 text-[#DC2626] font-bold text-[0.84rem] hover:bg-red-50"
                     >
-                      IR Khay {trayNum}
+                      Xóa
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+
+            <div className={`rounded-2xl border p-4 flex flex-col gap-3 ${subSurface}`}>
+              <p className="font-extrabold text-[0.94rem]">Thêm số người thân mới</p>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <input
+                  type="text"
+                  value={newContactName}
+                  onChange={(e) => setNewContactName(e.target.value)}
+                  placeholder="Tên (VD: Anh Minh)"
+                  className={`min-h-[44px] rounded-xl border px-3 text-[0.92rem] ${inputSurface}`}
+                />
+                <input
+                  type="text"
+                  value={newContactRelation}
+                  onChange={(e) => setNewContactRelation(e.target.value)}
+                  placeholder="Quan hệ (Con trai / Bác sĩ)"
+                  className={`min-h-[44px] rounded-xl border px-3 text-[0.92rem] ${inputSurface}`}
+                />
+              </div>
+              <div className="flex flex-wrap gap-2.5">
+                <input
+                  type="tel"
+                  value={newContactPhone}
+                  onChange={(e) => setNewContactPhone(e.target.value)}
+                  placeholder="Số điện thoại (VD: 0912345678)"
+                  className={`flex-1 min-w-[180px] min-h-[44px] rounded-xl border px-3 text-[0.92rem] tabular-nums ${inputSurface}`}
+                />
+                <button
+                  type="button"
+                  onClick={() => void handleAddSosContact()}
+                  disabled={savingGeneral}
+                  className="min-h-[44px] px-4 rounded-xl bg-[#DC2626] hover:bg-[#B91C1C] text-white font-bold text-[0.9rem]"
+                >
+                  Thêm số SOS
+                </button>
+              </div>
+            </div>
+          </section>
+        </div>
+      ) : (
+        /* Advanced Settings (Admin Only — Zero code blocks, zero API keys, zero GPIO pinouts, zero USB Serial) */
+        <div className="flex flex-col gap-6">
+          {/* Device & Firebase Status Overview */}
+          <div className={`rounded-[24px] p-6 border shadow-sm grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 ${cardSurface}`}>
+            <div className={`rounded-xl border p-4 ${subSurface}`}>
+              <p className="text-[0.8rem] font-bold opacity-75">Mã thiết bị</p>
+              <p className="text-[1.1rem] font-extrabold text-[#0D9488] mt-1">
+                {DEFAULT_DEVICE_ID}
+              </p>
+            </div>
+            <div className={`rounded-xl border p-4 ${subSurface}`}>
+              <p className="text-[0.8rem] font-bold opacity-75">Trạng thái kết nối</p>
+              <p className="text-[1.1rem] font-extrabold mt-1">
+                {deviceStatus === 'ONLINE'
+                  ? 'ONLINE'
+                  : deviceStatus === 'WAITING'
+                    ? 'Đang chờ dữ liệu'
+                    : 'OFFLINE'}
+              </p>
+            </div>
+            <div className={`rounded-xl border p-4 ${subSurface}`}>
+              <p className="text-[0.8rem] font-bold opacity-75">Trạng thái Firebase</p>
+              <p className="text-[1rem] font-extrabold mt-1 flex items-center gap-1.5">
+                <CheckCircle2 className="w-4 h-4 text-[#16A34A] shrink-0" aria-hidden="true" />
+                <span>{syncStatus.message}</span>
+              </p>
+            </div>
+            <div className={`rounded-xl border p-4 ${subSurface}`}>
+              <p className="text-[0.8rem] font-bold opacity-75">Phiên bản firmware</p>
+              <p className="text-[1.05rem] font-extrabold mt-1">
+                {hwDraft.firmwareVersion}
+              </p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
+            {/* Wi-Fi & Sensor Calibration */}
+            <section
+              aria-label="Cấu hình Wi-Fi và Hiệu chỉnh cảm biến"
+              className={`rounded-[24px] p-6 border shadow-sm flex flex-col gap-4 ${cardSurface}`}
+            >
+              <div className="flex items-center gap-2 font-extrabold text-[1.15rem] text-[#0D9488]">
+                <Wifi className="w-5 h-5 shrink-0" aria-hidden="true" />
+                <span>Cấu hình Wi-Fi &amp; Hiệu chỉnh cảm biến</span>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[0.82rem] font-bold opacity-80 mb-1">
+                    Tên Wi-Fi (SSID) thiết bị kết nối
+                  </label>
+                  <input
+                    type="text"
+                    value={hwDraft.wifiSsid}
+                    onChange={(e) =>
+                      setHwDraft((prev) => ({ ...prev, wifiSsid: e.target.value }))
+                    }
+                    placeholder="VD: NhaGiaDinh_WiFi"
+                    className={`w-full min-h-[44px] rounded-xl border px-3 text-[0.94rem] ${inputSurface}`}
+                  />
+                </div>
+                <div>
+                  <label className="block text-[0.82rem] font-bold opacity-80 mb-1">
+                    Mật khẩu Wi-Fi mới (chỉ gửi lệnh tạm)
+                  </label>
+                  <input
+                    type="password"
+                    value={wifiPasswordDraft}
+                    onChange={(e) => setWifiPasswordDraft(e.target.value)}
+                    placeholder="Để trống nếu giữ nguyên"
+                    className={`w-full min-h-[44px] rounded-xl border px-3 text-[0.94rem] ${inputSurface}`}
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3 pt-2 border-t border-slate-200/60">
+                <div>
+                  <label className="block text-[0.82rem] font-bold opacity-80 mb-1">
+                    Mốc nền MQ-135 (ADC)
+                  </label>
+                  <input
+                    type="number"
+                    min={100}
+                    max={3000}
+                    value={hwDraft.mq135BaselineAdc}
+                    onChange={(e) =>
+                      setHwDraft((prev) => ({
+                        ...prev,
+                        mq135BaselineAdc: Number(e.target.value) || 0,
+                      }))
+                    }
+                    className={`w-full min-h-[44px] rounded-xl border px-3 text-[0.94rem] tabular-nums ${inputSurface}`}
+                  />
+                </div>
+                <div>
+                  <label className="block text-[0.82rem] font-bold opacity-80 mb-1">
+                    Ngưỡng cảnh báo MQ-135 (ADC)
+                  </label>
+                  <input
+                    type="number"
+                    min={500}
+                    max={4095}
+                    value={hwDraft.mq135AlertThresholdAdc}
+                    onChange={(e) =>
+                      setHwDraft((prev) => ({
+                        ...prev,
+                        mq135AlertThresholdAdc: Number(e.target.value) || 0,
+                      }))
+                    }
+                    className={`w-full min-h-[44px] rounded-xl border px-3 text-[0.94rem] tabular-nums ${inputSurface}`}
+                  />
+                </div>
+                <div>
+                  <label className="block text-[0.82rem] font-bold opacity-80 mb-1">
+                    Bù nhiệt độ DHT22 (°C)
+                  </label>
+                  <input
+                    type="number"
+                    step={0.1}
+                    min={-10}
+                    max={10}
+                    value={hwDraft.dhtTempOffset}
+                    onChange={(e) =>
+                      setHwDraft((prev) => ({
+                        ...prev,
+                        dhtTempOffset: Number(e.target.value) || 0,
+                      }))
+                    }
+                    className={`w-full min-h-[44px] rounded-xl border px-3 text-[0.94rem] tabular-nums ${inputSurface}`}
+                  />
+                </div>
+                <div>
+                  <label className="block text-[0.82rem] font-bold opacity-80 mb-1">
+                    Bù độ ẩm DHT22 (%)
+                  </label>
+                  <input
+                    type="number"
+                    step={1}
+                    min={-25}
+                    max={25}
+                    value={hwDraft.dhtHumidityOffset}
+                    onChange={(e) =>
+                      setHwDraft((prev) => ({
+                        ...prev,
+                        dhtHumidityOffset: Number(e.target.value) || 0,
+                      }))
+                    }
+                    className={`w-full min-h-[44px] rounded-xl border px-3 text-[0.94rem] tabular-nums ${inputSurface}`}
+                  />
+                </div>
+              </div>
+
+              <div className="flex flex-wrap gap-2.5 pt-2">
+                <button
+                  type="button"
+                  disabled={busyHardware}
+                  onClick={() => void handleAdminCommand('SYNC_CONFIG')}
+                  className="min-h-[44px] flex-1 px-4 rounded-xl bg-[#0D9488] hover:bg-[#0F766E] text-white font-bold text-[0.9rem] flex items-center justify-center gap-2"
+                >
+                  <Save className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  <span>Đồng bộ cấu hình</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={busyHardware}
+                  onClick={() => void handleAdminCommand('CHECK_SENSORS')}
+                  className="min-h-[44px] px-4 rounded-xl bg-[#0056B3] hover:bg-[#0284C7] text-white font-bold text-[0.9rem] flex items-center justify-center gap-2"
+                >
+                  <Activity className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  <span>Kiểm tra cảm biến</span>
+                </button>
+              </div>
+              {hwDraft.lastSensorCheckResult && (
+                <p className="text-[0.84rem] font-semibold opacity-85">
+                  Kiểm tra gần nhất ({hwDraft.lastSensorCheckAt || '--:--'}): {hwDraft.lastSensorCheckResult}
+                </p>
+              )}
+            </section>
+
+            {/* Servo Calibration & Motor Test */}
+            <section
+              aria-label="Hiệu chỉnh Servo 4 khay và Kiểm tra động cơ"
+              className={`rounded-[24px] p-6 border shadow-sm flex flex-col gap-4 ${cardSurface}`}
+            >
+              <div className="flex items-center gap-2 font-extrabold text-[1.15rem] text-[#0D9488]">
+                <Sliders className="w-5 h-5 shrink-0" aria-hidden="true" />
+                <span>Hiệu chỉnh Servo &amp; Kiểm tra động cơ</span>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                {(['Khay 1 (Sáng)', 'Khay 2 (Trưa)', 'Khay 3 (Chiều)', 'Khay 4 (Tối)'] as const).map(
+                  (label, idx) => (
+                    <div key={label}>
+                      <label className="block text-[0.78rem] font-bold opacity-80 mb-1">
+                        {label} (°)
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={180}
+                        value={hwDraft.servoAngles[idx]}
+                        onChange={(e) => {
+                          const val = Math.max(0, Math.min(180, Number(e.target.value) || 0));
+                          setHwDraft((prev) => {
+                            const nextAngles: [number, number, number, number] = [
+                              ...prev.servoAngles,
+                            ] as [number, number, number, number];
+                            nextAngles[idx] = val;
+                            return { ...prev, servoAngles: nextAngles };
+                          });
+                        }}
+                        className={`w-full min-h-[44px] rounded-xl border px-3 text-[0.94rem] tabular-nums ${inputSurface}`}
+                      />
+                    </div>
+                  )
+                )}
+              </div>
+
+              <button
+                type="button"
+                disabled={busyHardware}
+                onClick={() => void handleAdminCommand('CALIBRATE_SERVO')}
+                className="min-h-[44px] rounded-xl bg-[#0D9488] hover:bg-[#0F766E] text-white font-bold text-[0.9rem] flex items-center justify-center gap-2"
+              >
+                <Cpu className="w-4 h-4 shrink-0" aria-hidden="true" />
+                <span>Lưu &amp; Hiệu chỉnh góc Servo 4 khay</span>
+              </button>
+
+              <div className="pt-3 border-t border-slate-200/60 flex flex-col gap-2.5">
+                <p className="font-extrabold text-[0.94rem] flex items-center gap-1.5">
+                  <Fan className="w-4 h-4 text-[#0D9488] shrink-0" aria-hidden="true" />
+                  <span>Kiểm tra động cơ quạt lọc (Gửi lệnh qua Firebase)</span>
+                </p>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                  {([0, 1, 2, 3] as PurifierLevel[]).map((lv) => (
+                    <button
+                      key={lv}
+                      type="button"
+                      disabled={busyHardware}
+                      onClick={() => void handleAdminCommand('MOTOR_TEST', lv)}
+                      className={`min-h-[42px] rounded-xl border font-bold text-[0.84rem] transition-colors ${
+                        hwDraft.lastMotorTestLevel === lv
+                          ? 'bg-[#0056B3] border-[#0056B3] text-white'
+                          : `${subSurface} hover:border-[#0D9488]`
+                      }`}
+                    >
+                      {lv === 0 ? 'Tắt quạt' : `Thử: ${FAN_LEVEL_NAMES[lv]}`}
                     </button>
                   ))}
                 </div>
-              </>
-            )}
-
-            {isAdmin && state.pendingEsp32Commands.length > 0 && (
-              <button
-                type="button"
-                onClick={() => void onAckCommands()}
-                className="min-h-[42px] rounded-xl bg-slate-200 hover:bg-slate-300 text-[#0F172A] font-bold text-[0.86rem]"
-              >
-                Xóa hàng đợi lệnh phần cứng ({state.pendingEsp32Commands.length})
-              </button>
-            )}
-          </div>
-        </div>
-
-        {/* Right: ESP32 Endpoints + Unified Schema Arduino C++ Code */}
-        <div className={`lg:col-span-7 rounded-[22px] p-6 border shadow-sm flex flex-col gap-4 ${cardSurface}`}>
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2 text-[#0D9488] font-extrabold text-[1.08rem]">
-              <Cpu className="w-5 h-5 shrink-0" aria-hidden="true" />
-              <span>Cấu trúc Firebase RTDB &amp; Code ESP32 Chuẩn Thống Nhất</span>
-            </div>
-            <button
-              type="button"
-              onClick={() => void handleConnectUsbSerial()}
-              className="min-h-[40px] px-3.5 rounded-xl bg-[#0F2D4A] hover:bg-[#134E4A] text-white font-bold text-[0.85rem] flex items-center gap-1.5"
-            >
-              <Usb className="w-4 h-4 shrink-0" aria-hidden="true" />
-              <span>Kết nối USB Serial</span>
-            </button>
+                {hwDraft.lastMotorTestAt && (
+                  <p className="text-[0.82rem] opacity-80">
+                    Lần kiểm tra gần nhất lúc {hwDraft.lastMotorTestAt}: Mức {FAN_LEVEL_NAMES[hwDraft.lastMotorTestLevel ?? 0]}.
+                  </p>
+                )}
+              </div>
+            </section>
           </div>
 
-          {serialStatus && (
-            <p className="rounded-xl bg-[#FFFBEB] text-[#B45309] px-3.5 py-2.5 text-[0.88rem] font-semibold">
-              {serialStatus}
-            </p>
-          )}
-
-          <div className="rounded-xl bg-slate-950 text-teal-300 p-4 text-[0.8rem] font-mono space-y-1.5 break-all">
-            <div>SENSORS  (/sensors):      {telemetryEndpoint}</div>
-            <div className="text-sky-300">PILLBOX  (/pillBox):      {pillBoxEndpoint}</div>
-            <div className="text-emerald-300">COMMANDS (/commands/fan): {commandsEndpoint}</div>
-            <div className="text-amber-300">ALERTS   (/alerts):       {alertsEndpoint}</div>
-            <div className="text-slate-400 text-[0.74rem] pt-1">
-              Fallback API URL: {baseUrl}/api/esp32/telemetry · Bắt buộc có device_id, timestamp, source
-            </div>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-            <button
-              type="button"
-              onClick={() => void handleCopy(telemetryEndpoint, 'endpoint')}
-              className={`min-h-[44px] rounded-xl border font-bold text-[0.9rem] flex items-center justify-center gap-2 ${subSurface}`}
-            >
-              {copiedEndpoint ? (
-                <>
-                  <Check className="w-4 h-4 text-[#16A34A]" aria-hidden="true" />
-                  <span>Đã sao chép Endpoint</span>
-                </>
-              ) : (
-                <>
-                  <Copy className="w-4 h-4" aria-hidden="true" />
-                  <span>Chép URL Firebase /sensors</span>
-                </>
-              )}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setShowSketch((prev) => !prev)}
-              className="min-h-[44px] rounded-xl bg-[#0D9488] hover:bg-[#0F766E] text-white font-bold text-[0.9rem] flex items-center justify-center gap-2"
-            >
-              <Code2 className="w-4 h-4 shrink-0" aria-hidden="true" />
-              <span>{showSketch ? 'Thu gọn code ESP32 (.ino)' : 'Mở code mẫu ESP32 (.ino)'}</span>
-            </button>
-          </div>
-
-          {showSketch && (
-            <div className="flex flex-col gap-2">
-              <div className="flex items-center justify-between gap-3">
-                <span className="text-[0.86rem] font-bold text-[#0D9488]">
-                  Code Arduino C++ (device_id, timestamp, source, mq135Adc, DHT22, quạt 3 mức):
-                </span>
+          {/* Hardware Error Logs */}
+          <section
+            aria-label="Nhật ký lỗi phần cứng"
+            className={`rounded-[24px] p-6 border shadow-sm flex flex-col gap-3 ${cardSurface}`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <h3 className="text-[1.12rem] font-extrabold flex items-center gap-2">
+                <FileWarning className="w-5 h-5 text-[#D97706] shrink-0" aria-hidden="true" />
+                <span>Nhật ký lỗi thiết bị ({hwDraft.errorLogs.length})</span>
+              </h3>
+              {hwDraft.errorLogs.length > 0 && (
                 <button
                   type="button"
-                  onClick={() => void handleCopy(arduinoSketch, 'code')}
-                  className="px-3.5 py-2 rounded-lg bg-[#0F2D4A] text-white text-[0.8rem] font-bold whitespace-nowrap shrink-0"
+                  disabled={busyHardware}
+                  onClick={() => void handleAdminCommand('CLEAR_ERRORS')}
+                  className="min-h-[38px] px-3 py-1.5 rounded-xl border border-slate-300 text-[0.84rem] font-bold flex items-center gap-1.5"
                 >
-                  {copiedCode ? 'Đã chép code' : 'Chép toàn bộ code'}
+                  <RefreshCw className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  <span>Xóa nhật ký lỗi</span>
                 </button>
-              </div>
-              <pre className="rounded-xl bg-slate-950 text-slate-100 p-4 text-[0.76rem] font-mono overflow-x-auto max-h-[300px]">
-                {arduinoSketch}
-              </pre>
+              )}
             </div>
-          )}
+
+            {hwDraft.errorLogs.length === 0 ? (
+              <p className="text-[0.92rem] opacity-80">
+                Hiện chưa có lỗi phần cứng nào được ghi nhận từ {DEFAULT_DEVICE_ID}.
+              </p>
+            ) : (
+              <ul className="divide-y divide-slate-200/70 dark:divide-slate-800 text-[0.9rem]">
+                {hwDraft.errorLogs.map((log) => (
+                  <li key={log.id} className="py-2.5 flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-bold">
+                      [{log.code}] {log.message}
+                    </span>
+                    <span className="text-[0.82rem] opacity-75 tabular-nums">
+                      {log.timestamp}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
         </div>
-      </div>
-    </section>
+      )}
+    </div>
   );
 }

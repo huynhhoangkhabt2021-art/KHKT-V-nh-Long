@@ -1,5 +1,4 @@
 import {
-  FlaskConical,
   Info,
   Mic,
   MicOff,
@@ -12,7 +11,7 @@ import { useRef, useState } from 'react';
 import { askDoctorAi } from '../../services/smartHealthClient';
 import type {
   AutoPurifierStatus,
-  DataMode,
+  DeviceConnectionStatus,
   EnvironmentReading,
   MedicationDose,
 } from '../../types/health';
@@ -25,8 +24,7 @@ import {
 
 interface WebDoctorAiSectionProps {
   darkMode: boolean;
-  dataMode: DataMode;
-  isEsp32Online: boolean;
+  deviceStatus: DeviceConnectionStatus;
   environment: EnvironmentReading;
   purifier: AutoPurifierStatus;
   doses: MedicationDose[];
@@ -44,10 +42,10 @@ const TOPIC_QUESTIONS: Array<{
   {
     id: 'q-sensors',
     topic: 'sensors',
-    categoryLabel: 'Giải thích cảm biến',
+    categoryLabel: 'Giải thích chỉ số môi trường',
     question:
       'Giải thích giúp tui chỉ số DHT22 và MQ-135 (ADC) hiện tại có ý nghĩa gì, quạt 3 mức hoạt động ra sao?',
-    summary: 'Hiểu đúng nhiệt độ, độ ẩm, tín hiệu khí MQ-135 và chế độ quạt.',
+    summary: 'Hiểu đúng nhiệt độ, độ ẩm, tín hiệu khí MQ-135 và quạt lọc.',
   },
   {
     id: 'q-med-usage',
@@ -55,12 +53,12 @@ const TOPIC_QUESTIONS: Array<{
     categoryLabel: 'Hướng dẫn dùng thiết bị',
     question:
       'Hướng dẫn tui cách dùng 4 khay thuốc và phân biệt Đã phát với Đã xác nhận uống?',
-    summary: 'Quy trình đẩy khay Servo, đèn LED/loa và cảm biến hồng ngoại.',
+    summary: 'Quy trình đẩy khay Servo, cảm biến hồng ngoại và xác nhận uống.',
   },
   {
     id: 'q-bp-dizzy',
     topic: 'symptoms',
-    categoryLabel: 'Hỏi đáp sức khỏe',
+    categoryLabel: 'Tham khảo sức khỏe',
     question:
       'Tui cảm thấy hơi mệt, chóng mặt, có bệnh nền huyết áp cao thì cần xử trí bước đầu thế nào?',
     summary: 'Hướng dẫn nghỉ ngơi an toàn, theo dõi và dấu hiệu cần gọi 115.',
@@ -71,13 +69,12 @@ const FILTERS: Array<{ id: TopicFilter; label: string }> = [
   { id: 'all', label: 'Tất cả' },
   { id: 'sensors', label: 'Cảm biến & Quạt' },
   { id: 'medication', label: 'Hướng dẫn thiết bị' },
-  { id: 'symptoms', label: 'Hỏi đáp sức khỏe' },
+  { id: 'symptoms', label: 'Chăm sóc sức khỏe' },
 ];
 
 export function WebDoctorAiSection({
   darkMode,
-  dataMode,
-  isEsp32Online,
+  deviceStatus,
   environment,
   purifier,
   doses,
@@ -98,7 +95,7 @@ export function WebDoctorAiSection({
       ? TOPIC_QUESTIONS
       : TOPIC_QUESTIONS.filter((item) => item.topic === filter);
 
-  const askDoctor = async (textToAsk: string) => {
+  const askAssistant = async (textToAsk: string) => {
     const clean = textToAsk.trim();
     if (!clean || loading) return;
     setVoiceError(null);
@@ -109,8 +106,9 @@ export function WebDoctorAiSection({
 
     try {
       const reply = await askDoctorAi(clean, {
-        dataMode,
-        isEsp32Online,
+        dataMode: 'REAL',
+        hasLiveData: deviceStatus !== 'WAITING',
+        isEsp32Online: deviceStatus === 'ONLINE',
         environment,
         purifier,
         doses,
@@ -123,7 +121,7 @@ export function WebDoctorAiSection({
       });
     } catch {
       setAnswer(
-        'Hiện chưa kết nối được với Trợ lý AI. Nếu cần hỗ trợ khẩn cấp, xin bấm nút Đỏ Cấp Cứu SOS.'
+        'Hiện chưa kết nối được với Trợ lý sức khỏe. Nếu cần hỗ trợ khẩn cấp, xin bấm nút Cấp cứu SOS.'
       );
     } finally {
       setLoading(false);
@@ -145,7 +143,7 @@ export function WebDoctorAiSection({
       onResult: (transcript) => {
         setQuestion(transcript);
         setListening(false);
-        void askDoctor(transcript);
+        void askAssistant(transcript);
       },
       onError: (msg) => {
         setVoiceError(msg);
@@ -182,55 +180,38 @@ export function WebDoctorAiSection({
 
   return (
     <section
-      id="bac-si-ai"
-      aria-label="Trợ lý AI Gemini tư vấn sức khỏe và thiết bị"
-      className={`border-y py-10 transition-colors ${
+      id="tro-ly-suc-khoe"
+      aria-label="Trợ lý sức khỏe gia đình"
+      className={`rounded-[24px] border p-6 sm:p-8 transition-colors ${
         darkMode
           ? 'bg-slate-900/60 border-slate-800 text-white'
           : 'bg-[#F0FDFA]/80 border-teal-100 text-[#0F172A]'
       }`}
     >
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 flex flex-col gap-6">
+      <div className="flex flex-col gap-6">
         <div className="flex flex-col xl:flex-row xl:items-end justify-between gap-4">
           <div className="min-w-0">
             <p className="text-[0.9rem] font-bold text-[#0D9488]">
-              Trợ lý AI Gemini · Giải thích cảm biến, thiết bị &amp; sức khỏe thường thức
+              Trợ lý sức khỏe · Giải thích chỉ số cảm biến &amp; Hướng dẫn sử dụng thiết bị
             </p>
             <h2
               className="text-[1.65rem] sm:text-[1.85rem] font-extrabold tracking-tight"
               style={{ textWrap: 'balance' }}
             >
-              Tư vấn sức khỏe bằng giọng nói &amp; văn bản
+              Trợ lý sức khỏe (Giọng nói &amp; Văn bản)
             </h2>
-            <div className="flex flex-wrap gap-2 mt-2">
-              <p
-                className={`inline-flex items-center gap-2 rounded-xl border px-3.5 py-2 text-[0.9rem] font-semibold ${
-                  darkMode
-                    ? 'bg-amber-950/40 border-amber-700/60 text-amber-200'
-                    : 'bg-[#FFFBEB] border-amber-200 text-[#92400E]'
-                }`}
-              >
-                <Info className="w-4 h-4 shrink-0" aria-hidden="true" />
-                <span>
-                  <strong>Thông tin chỉ mang tính chất tham khảo.</strong> Trợ lý AI KHÔNG tự chẩn đoán bệnh và KHÔNG tự ý thay đổi liều thuốc.
-                </span>
-              </p>
-
-              {dataMode === 'SIMULATION' && (
-                <p
-                  className={`inline-flex items-center gap-2 rounded-xl border px-3.5 py-2 text-[0.9rem] font-bold ${
-                    darkMode
-                      ? 'bg-slate-800 border-amber-600 text-amber-300'
-                      : 'bg-white border-amber-300 text-[#B45309]'
-                  }`}
-                >
-                  <FlaskConical className="w-4 h-4 shrink-0" aria-hidden="true" />
-                  <span>
-                    Đang ở chế độ SIMULATION — AI không coi số đo mô phỏng là tình trạng bệnh nhân thật.
-                  </span>
-                </p>
-              )}
-            </div>
+            <p
+              className={`mt-2 inline-flex items-center gap-2 rounded-xl border px-3.5 py-2 text-[0.9rem] font-semibold ${
+                darkMode
+                  ? 'bg-amber-950/40 border-amber-700/60 text-amber-200'
+                  : 'bg-[#FFFBEB] border-amber-200 text-[#92400E]'
+              }`}
+            >
+              <Info className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <span>
+                <strong>Thông tin chỉ mang tính chất tham khảo.</strong> Trợ lý sức khỏe KHÔNG chẩn đoán bệnh và KHÔNG thay đổi liều lượng thuốc.
+              </span>
+            </p>
           </div>
 
           <div className="flex flex-wrap lg:flex-nowrap items-center gap-2 shrink-0">
@@ -239,7 +220,7 @@ export function WebDoctorAiSection({
                 key={item.id}
                 type="button"
                 onClick={() => setFilter(item.id)}
-                className={`min-h-[42px] px-4 py-2 rounded-xl text-[0.9rem] font-bold transition-colors whitespace-nowrap ${
+                className={`min-h-[44px] px-4 py-2 rounded-xl text-[0.9rem] font-bold transition-colors whitespace-nowrap ${
                   filter === item.id
                     ? 'bg-[#0D9488] text-white shadow-sm'
                     : darkMode
@@ -258,9 +239,9 @@ export function WebDoctorAiSection({
             <button
               key={item.id}
               type="button"
-              onClick={() => void askDoctor(item.question)}
+              onClick={() => void askAssistant(item.question)}
               disabled={loading}
-              className={`text-left rounded-[20px] p-5 border hover:border-[#0D9488] shadow-sm hover:shadow-md transition-all flex flex-col justify-between gap-3 group ${cardSurface}`}
+              className={`text-left rounded-[20px] p-5 border hover:border-[#0D9488] shadow-sm transition-colors flex flex-col justify-between gap-3 group ${cardSurface}`}
             >
               <div>
                 <p className="text-[0.85rem] font-bold text-[#0D9488]">
@@ -289,10 +270,10 @@ export function WebDoctorAiSection({
             <button
               type="button"
               onClick={handleToggleMic}
-              className={`lg:col-span-4 min-h-[60px] rounded-2xl px-5 py-3 text-white font-extrabold text-[1rem] flex items-center justify-center gap-2.5 shadow-md transition-all active:scale-[0.99] ${
+              className={`lg:col-span-4 min-h-[56px] rounded-2xl px-5 py-3 text-white font-extrabold text-[1rem] flex items-center justify-center gap-2.5 shadow-sm transition-colors ${
                 listening
-                  ? 'bg-[#DC2626] shadow-[#DC2626]/25'
-                  : 'bg-[#0D9488] hover:bg-[#0F766E] shadow-[#0D9488]/20'
+                  ? 'bg-[#DC2626]'
+                  : 'bg-[#0D9488] hover:bg-[#0F766E]'
               }`}
             >
               {listening ? (
@@ -303,7 +284,7 @@ export function WebDoctorAiSection({
               ) : (
                 <>
                   <Mic className="w-6 h-6 shrink-0" aria-hidden="true" />
-                  <span>Hỏi Bác sĩ bằng giọng nói</span>
+                  <span>Hỏi Trợ lý bằng giọng nói</span>
                 </>
               )}
             </button>
@@ -311,20 +292,20 @@ export function WebDoctorAiSection({
             <form
               onSubmit={(e) => {
                 e.preventDefault();
-                void askDoctor(question);
+                void askAssistant(question);
               }}
               className="lg:col-span-8 flex items-stretch gap-3"
             >
-              <label htmlFor="web-doctor-input" className="sr-only">
-                Nhập câu hỏi cho Trợ lý AI
+              <label htmlFor="web-assistant-input" className="sr-only">
+                Nhập câu hỏi cho Trợ lý sức khỏe
               </label>
               <input
-                id="web-doctor-input"
+                id="web-assistant-input"
                 type="text"
                 value={question}
                 onChange={(e) => setQuestion(e.target.value)}
-                placeholder="Hỏi về chỉ số DHT22/MQ-135, cách dùng khay thuốc hoặc triệu chứng..."
-                className={`flex-1 min-w-0 min-h-[60px] rounded-2xl border px-4 text-[1rem] focus:outline-none focus:ring-4 focus:ring-[#0D9488]/25 focus:border-[#0D9488] ${
+                placeholder="Hỏi về chỉ số DHT22/MQ-135, cách dùng khay thuốc hoặc chăm sóc sức khỏe..."
+                className={`flex-1 min-w-0 min-h-[56px] rounded-2xl border px-4 text-[1rem] focus:outline-none focus:ring-4 focus:ring-[#0D9488]/25 focus:border-[#0D9488] ${
                   darkMode
                     ? 'bg-slate-800 border-slate-600 text-white placeholder:text-slate-400'
                     : 'bg-[#F8FAFC] border-slate-300 text-[#0F172A] placeholder:text-slate-500'
@@ -333,7 +314,7 @@ export function WebDoctorAiSection({
               <button
                 type="submit"
                 disabled={loading || !question.trim()}
-                className="min-h-[60px] px-6 rounded-2xl bg-[#0056B3] hover:bg-[#0284C7] disabled:bg-slate-400 text-white font-bold text-[1rem] flex items-center justify-center gap-2 whitespace-nowrap shrink-0"
+                className="min-h-[56px] px-6 rounded-2xl bg-[#0056B3] hover:bg-[#0284C7] disabled:bg-slate-400 text-white font-bold text-[1rem] flex items-center justify-center gap-2 whitespace-nowrap shrink-0"
               >
                 <Send className="w-5 h-5 shrink-0" aria-hidden="true" />
                 <span>Gửi câu hỏi</span>
@@ -359,7 +340,7 @@ export function WebDoctorAiSection({
                 <div className="flex items-center gap-2 text-[#0D9488] font-bold text-[0.98rem]">
                   <Stethoscope className="w-5 h-5 shrink-0" aria-hidden="true" />
                   <span>
-                    {lastAsked ? `Câu hỏi: "${lastAsked}"` : 'Giải đáp từ Trợ lý AI'}
+                    {lastAsked ? `Câu hỏi: "${lastAsked}"` : 'Giải đáp từ Trợ lý sức khỏe'}
                   </span>
                 </div>
                 {answer && !loading && (
@@ -385,7 +366,7 @@ export function WebDoctorAiSection({
 
               {loading ? (
                 <p className="text-[1.05rem] font-bold text-[#0056B3] dark:text-sky-300">
-                  Trợ lý AI đang tổng hợp thông tin an toàn và đúng trọng tâm...
+                  Trợ lý sức khỏe đang tổng hợp thông tin an toàn và dễ hiểu...
                 </p>
               ) : (
                 <>

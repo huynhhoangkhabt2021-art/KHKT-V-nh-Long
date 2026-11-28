@@ -12,22 +12,20 @@ import { useState } from 'react';
 import type {
   ActivityEventType,
   ActivityHistoryEntry,
-  DataMode,
 } from '../../types/health';
 import {
   buildActivityCsvReport,
+  DEFAULT_DEVICE_ID,
   filterActivityHistory,
 } from '../../utils/telemetryModeLogic';
 
 interface WebActivityHistorySectionProps {
   darkMode: boolean;
-  dataMode: DataMode;
   entries: ActivityHistoryEntry[];
 }
 
 export function WebActivityHistorySection({
   darkMode,
-  dataMode,
   entries,
 }: WebActivityHistorySectionProps) {
   const [dateFilter, setDateFilter] = useState<string>('all');
@@ -41,7 +39,6 @@ export function WebActivityHistorySection({
   const filtered = filterActivityHistory(entries, {
     dateKey: dateFilter,
     type: typeFilter,
-    mode: dataMode,
   });
 
   const handleExportCsv = () => {
@@ -52,14 +49,14 @@ export function WebActivityHistorySection({
     link.href = url;
     link.setAttribute(
       'download',
-      `smart-healthcare-history-${dataMode.toLowerCase()}-${new Date().toISOString().slice(0, 10)}.csv`
+      `smart-healthcare-history-${new Date().toISOString().slice(0, 10)}.csv`
     );
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
     URL.revokeObjectURL(url);
     setExportNotice(
-      `Đã xuất báo cáo CSV (${filtered.length} dòng dữ liệu chế độ ${dataMode}) thành công.`
+      `Đã xuất báo cáo CSV (${filtered.length} dòng dữ liệu từ ${DEFAULT_DEVICE_ID}) thành công.`
     );
   };
 
@@ -92,19 +89,19 @@ export function WebActivityHistorySection({
     <section
       id="lich-su-hoat-dong"
       aria-label="Lịch sử hoạt động & Xuất báo cáo"
-      className="max-w-7xl mx-auto px-4 sm:px-6 py-10 flex flex-col gap-6"
+      className="flex flex-col gap-5"
     >
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
-          <p className="text-[0.9rem] font-bold text-[#0D9488] flex items-center gap-1.5">
+          <p className="text-[0.88rem] font-bold text-[#0D9488] flex items-center gap-1.5">
             <FileText className="w-4 h-4 shrink-0" aria-hidden="true" />
             <span>
-              Nhật ký Môi trường · Cấp phát thuốc · Tốc độ quạt · Cảnh báo ({dataMode})
+              Nhật ký Môi trường · Cấp phát thuốc · Quạt lọc · Cảnh báo ({DEFAULT_DEVICE_ID})
             </span>
           </p>
-          <h2 className="text-[1.85rem] font-extrabold tracking-tight">
+          <h3 className="text-[1.4rem] font-extrabold tracking-tight">
             Lịch Sử Hoạt Động ({filtered.length} bản ghi)
-          </h2>
+          </h3>
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5 print:hidden">
@@ -180,8 +177,8 @@ export function WebActivityHistorySection({
       {/* History Table */}
       <div className={`rounded-[22px] border shadow-sm overflow-hidden ${cardSurface}`}>
         {filtered.length === 0 ? (
-          <div className="p-8 text-center text-[0.98rem] font-semibold opacity-75">
-            Chưa có bản ghi lịch sử nào trong chế độ {dataMode} theo bộ lọc đã chọn.
+          <div className="p-8 text-center text-[0.96rem] font-semibold opacity-75">
+            Chưa có bản ghi lịch sử nào được ghi nhận.
           </div>
         ) : (
           <div className="overflow-x-auto">
@@ -198,7 +195,7 @@ export function WebActivityHistorySection({
                   <th className="py-3.5 px-4 font-extrabold">Loại sự kiện</th>
                   <th className="py-3.5 px-4 font-extrabold">Tóm tắt</th>
                   <th className="py-3.5 px-4 font-extrabold">Chi tiết</th>
-                  <th className="py-3.5 px-4 font-extrabold">Thiết bị / Nguồn</th>
+                  <th className="py-3.5 px-4 font-extrabold">Thiết bị</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200/70 dark:divide-slate-800">
@@ -221,7 +218,7 @@ export function WebActivityHistorySection({
                       </td>
                       <td className="py-3.5 px-4 font-bold">{entry.summary}</td>
                       <td className="py-3.5 px-4 opacity-90">{entry.details}</td>
-                      <td className="py-3.5 px-4 text-[0.8rem] font-mono opacity-75 whitespace-nowrap">
+                      <td className="py-3.5 px-4 text-[0.82rem] font-mono opacity-75 whitespace-nowrap">
                         <div>{entry.device_id}</div>
                         <div>{entry.source}</div>
                       </td>

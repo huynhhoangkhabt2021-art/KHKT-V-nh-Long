@@ -4,7 +4,9 @@ export type FeelingMood = 'Khỏe' | 'Tạm ổn' | 'Hơi mệt';
 
 export type HealthTone = 'safe' | 'warning' | 'danger';
 
-export type DataMode = 'REAL' | 'SIMULATION';
+export type DataMode = 'REAL';
+
+export type DeviceConnectionStatus = 'WAITING' | 'ONLINE' | 'OFFLINE';
 
 export type FanMode = 'auto' | 'manual';
 
@@ -18,12 +20,13 @@ export type UserRole =
 export type PurifierLevel = 0 | 1 | 2 | 3;
 
 export type MedicationDispenseState =
-  | 'waiting'
-  | 'due'
-  | 'dispensing'
-  | 'dispensed'
-  | 'failed'
-  | 'confirmed_taken';
+  | 'WAITING'
+  | 'MEDICINE_DUE'
+  | 'DISPENSING'
+  | 'DISPENSED'
+  | 'DISPENSE_FAILED'
+  | 'USER_CONFIRMED'
+  | 'MISSED';
 
 export type AlertCategory =
   | 'med_due'
@@ -42,16 +45,19 @@ export type ActivityEventType =
   | 'alert';
 
 export type AppView =
-  | 'home'
-  | 'sensors'
-  | 'trays'
+  | 'overview'
+  | 'medications'
+  | 'air'
   | 'alerts'
-  | 'history'
+  | 'caregiver'
+  | 'sos';
+
+export type CaregiverSubTab =
   | 'health-record'
-  | 'sos'
-  | 'doctor-ai'
+  | 'assistant'
   | 'docs'
-  | 'settings';
+  | 'general-settings'
+  | 'advanced-settings';
 
 export interface AuthUser {
   id: string;
@@ -70,6 +76,51 @@ export interface ExtraSensorReading {
   status?: HealthTone;
 }
 
+export interface IrTraySensors {
+  tray1_detected: boolean;
+  tray2_detected: boolean;
+  tray3_detected: boolean;
+  tray4_detected: boolean;
+  updatedAt?: string;
+}
+
+export interface FanTelemetryState {
+  mode: FanMode;
+  requestedLevel: PurifierLevel;
+  driverReady: boolean;
+  actualLevel: PurifierLevel | null;
+}
+
+export interface GeneralAppSettings {
+  volume: number; // 0..100
+  soundAlertsEnabled: boolean;
+  browserNotificationsEnabled: boolean;
+}
+
+export interface HardwareErrorLogEntry {
+  id: string;
+  timestamp: string;
+  code: string;
+  message: string;
+}
+
+export interface AdminHardwareConfig {
+  deviceId: string;
+  wifiSsid: string;
+  wifiGatewayNote?: string;
+  servoAngles: [number, number, number, number];
+  mq135BaselineAdc: number;
+  mq135AlertThresholdAdc: number;
+  dhtTempOffset: number;
+  dhtHumidityOffset: number;
+  firmwareVersion: string;
+  lastSensorCheckAt?: string;
+  lastSensorCheckResult?: string;
+  lastMotorTestLevel?: PurifierLevel;
+  lastMotorTestAt?: string;
+  errorLogs: HardwareErrorLogEntry[];
+}
+
 export interface MedicationDose {
   id: string;
   trayNumber: 1 | 2 | 3 | 4;
@@ -82,11 +133,11 @@ export interface MedicationDose {
   servoAngle: number;
   dispenseState?: MedicationDispenseState;
   taken: boolean;
-  takenAt?: string; // HH:MM (lúc thực sự xác nhận uống)
-  dispensedAt?: string; // HH:MM (lúc khay vừa đẩy ra)
+  takenAt?: string; // HH:MM (lúc người dùng/người chăm sóc xác nhận đã uống)
+  dispensedAt?: string; // HH:MM (lúc khay vừa đẩy ra / phát hiện IR qua khay)
   failureReason?: string;
   alarmActive?: boolean; // Đang bật đèn LED & âm thanh nhắc uống chờ cảm biến hồng ngoại
-  irClearedAt?: string;
+  irClearedAt?: string; // Thời điểm cảm biến hồng ngoại phát hiện thuốc đã lấy khỏi khay
   device_id?: string;
   timestamp?: string;
   source?: string;
@@ -105,7 +156,11 @@ export interface EnvironmentReading {
   humidity: number; // DHT22 %
   fanLevel?: PurifierLevel;
   fanMode?: FanMode;
+  fanRequestedLevel?: PurifierLevel;
+  fanDriverReady?: boolean;
+  fanActualLevel?: PurifierLevel | null;
   fanSpeed?: number | string;
+  ir?: IrTraySensors;
   sensorError?: string | null;
   extraSensors?: ExtraSensorReading[];
   source:
@@ -113,8 +168,7 @@ export interface EnvironmentReading {
     | 'esp32-http'
     | 'esp32-serial'
     | 'firebase-rtdb'
-    | 'esp32-rtdb'
-    | 'simulation';
+    | 'esp32-rtdb';
   updatedAt: string;
 }
 
@@ -199,6 +253,9 @@ export interface AutoPurifierStatus {
   autoMode: boolean;
   fanMode?: FanMode;
   level: PurifierLevel;
+  requestedLevel?: PurifierLevel;
+  driverReady?: boolean;
+  actualLevel?: PurifierLevel | null;
   levelLabel: string;
   reason: string;
   powerSavingNote: string;
@@ -371,6 +428,8 @@ export interface SmartHealthState {
   customDocs: CustomMedicalDoc[];
   familyAlerts: FamilyHealthAlert[];
   pendingEsp32Commands: Esp32PendingCommand[];
+  generalSettings?: GeneralAppSettings;
+  adminHardwareConfig?: AdminHardwareConfig;
   esp32LastSeen: string | null;
   setupCompleted: boolean;
 }

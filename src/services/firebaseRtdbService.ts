@@ -8,6 +8,7 @@ import {
 } from 'firebase/database';
 import { getFirebaseAnalytics, rtdb } from '../lib/firebase';
 import type {
+  AdminHardwareConfig,
   AlertCategory,
   AlertStatus,
   AutoPurifierStatus,
@@ -17,14 +18,20 @@ import type {
   MedicationDose,
   PurifierLevel,
 } from '../types/health';
-import { computeAutoPurifierState, formatClockTime } from '../utils/healthLogic';
+import { formatClockTime } from '../utils/healthLogic';
 import {
+  parseAdminHardwareConfigFromRtdb,
   parseHardwareAlertFromRtdb,
   parsePillBoxFromRtdb,
   parseSensorsFromRtdb,
   serializePillBoxToRtdb,
 } from '../utils/firebaseRtdbMapper';
+import { DEFAULT_DEVICE_ID } from '../utils/telemetryModeLogic';
 
+/**
+ * Subscribe to /sensors AND sibling /ir + /fan branches so hardware pushing
+ * either nested (/sensors/ir, /sensors/fan) or root (/ir, /fan) seamlessly merges.
+ */
 export function subscribeRtdbSensors(
   onUpdate: (data: {
     environment: EnvironmentReading;
@@ -35,16 +42,57 @@ export function subscribeRtdbSensors(
   onError?: (err: Error) => void
 ): Unsubscribe {
   void getFirebaseAnalytics();
-  const sensorsRef = ref(rtdb, 'sensors');
-  return onValue(
-    sensorsRef,
+  let latestSensors: unknown = null;
+  let latestIr: unknown = null;
+  let latestFan: unknown = null;
+
+  const emit = () => {
+    onUpdate(
+      parseSensorsFromRtdb(latestSensors, Date.now(), {
+        irRaw: latestIr,
+        fanRaw: latestFan,
+      })
+    );
+  };
+
+  const unsubSensors = onValue(
+    ref(rtdb, 'sensors'),
     (snapshot) => {
-      onUpdate(parseSensorsFromRtdb(snapshot.val()));
+      latestSensors = snapshot.val();
+      emit();
     },
     (error) => {
       onError?.(error);
     }
   );
+
+  const unsubIr = onValue(
+    ref(rtdb, 'ir'),
+    (snapshot) => {
+      latestIr = snapshot.val();
+      if (latestSensors) emit();
+    },
+    () => {
+      // Optional sibling branch
+    }
+  );
+
+  const unsubFan = onValue(
+    ref(rtdb, 'fan'),
+    (snapshot) => {
+      latestFan = snapshot.val();
+      if (latestSensors) emit();
+    },
+    () => {
+      // Optional sibling branch
+    }
+  );
+
+  return () => {
+    unsubSensors();
+    unsubIr();
+    unsubFan();
+  };
 }
 
 export function subscribeRtdbPillBox(
@@ -80,68 +128,20 @@ export function subscribeRtdbAlerts(
   );
 }
 
-export async function writeSensorsToRtdb(packet: {
-  device_id?: string;
-  aqi: number;
-  mq135Adc?: number;
-  mq135Ppm?: number;
-  temperature: number;
-  humidity: number;
-  hasDustSensor?: boolean;
-  pm25?: number;
-  fanMode?: FanMode;
-  fanLevel?: PurifierLevel;
-  fanSpeed?: number | string;
-  source?: string;
-}): Promise<void> {
-  const now = new Date();
-  const auto = computeAutoPurifierState(
-    packet.aqi,
-    packet.temperature,
-    packet.humidity
+export function subscribeRtdbDeviceConfig(
+  onUpdate: (config: AdminHardwareConfig) => void,
+  onError?: (err: Error) => void
+): Unsubscribe {
+  const configRef = ref(rtdb, `deviceConfig/${DEFAULT_DEVICE_ID}`);
+  return onValue(
+    configRef,
+    (snapshot) => {
+      onUpdate(parseAdminHardwareConfigFromRtdb(snapshot.val()));
+    },
+    (error) => {
+      onError?.(error);
+    }
   );
-  const fanLevel: PurifierLevel =
-    packet.fanLevel !== undefined ? packet.fanLevel : auto.level;
-  const fanSpeed =
-    packet.fanSpeed !== undefined
-      ? packet.fanSpeed
-      : fanLevel === 0
-        ? 0
-        : fanLevel === 1
-          ? 35
-          : fanLevel === 2
-            ? 65
-            : 100;
-  const mq135Adc =
-    packet.mq135Adc !== undefined
-      ? Math.round(packet.mq135Adc)
-      : Math.min(4095, Math.round((packet.aqi / 220) * 3200 + 300));
-
-  const payload: Record<string, unknown> = {
-    device_id: packet.device_id || 'esp32-smart-health-01',
-    timestamp: now.toISOString(),
-    source: packet.source || 'web-firebase-sync',
-    online: true,
-    aqi: Math.round(packet.aqi),
-    mq135Adc,
-    mq135Ppm:
-      packet.mq135Ppm !== undefined
-        ? Math.round(packet.mq135Ppm)
-        : Math.round(110 + packet.aqi * 2.1),
-    hasDustSensor: Boolean(packet.hasDustSensor),
-    temperature: Number(packet.temperature.toFixed(1)),
-    humidity: Math.round(packet.humidity),
-    fanMode: packet.fanMode || 'auto',
-    fanLevel,
-    fanSpeed,
-    updatedAt: formatClockTime(now),
-  };
-
-  if (packet.hasDustSensor && typeof packet.pm25 === 'number') {
-    payload.pm25 = Number(packet.pm25.toFixed(1));
-  }
-
-  await set(ref(rtdb, 'sensors'), payload);
 }
 
 export async function writeFanCommandToRtdb(payload: {
@@ -161,25 +161,80 @@ export async function writeFanCommandToRtdb(payload: {
           : 100;
 
   await set(ref(rtdb, 'commands/fan'), {
-    device_id: payload.device_id || 'esp32-smart-health-01',
+    device_id: payload.device_id || DEFAULT_DEVICE_ID,
     timestamp: now.toISOString(),
     source: 'web-admin-control',
     fanMode: payload.fanMode,
+    requested_level: payload.fanLevel,
     fanLevel: payload.fanLevel,
     fanSpeed,
     updatedBy: payload.updatedBy || 'admin',
   });
 
-  await update(ref(rtdb, 'sensors'), {
-    fanMode: payload.fanMode,
-    fanLevel: payload.fanLevel,
-    fanSpeed,
+  // Only update requested level & mode; driver_ready remains strictly controlled by ESP32 hardware
+  await update(ref(rtdb, 'fan'), {
+    mode: payload.fanMode,
+    requested_level: payload.fanLevel,
   });
+}
+
+export async function writeAdminHardwareConfigToRtdb(
+  config: AdminHardwareConfig,
+  commandAction?: {
+    type:
+      | 'SYNC_CONFIG'
+      | 'CHECK_SENSORS'
+      | 'MOTOR_TEST'
+      | 'CALIBRATE_SERVO'
+      | 'CLEAR_ERRORS';
+    motorLevel?: PurifierLevel;
+    wifiPassword?: string;
+  }
+): Promise<void> {
+  const now = new Date();
+  // Never store plaintext Wi-Fi password in permanent public config node; send transient Wi-Fi update only via command if supplied
+  const safeConfig = {
+    deviceId: DEFAULT_DEVICE_ID,
+    wifiSsid: config.wifiSsid,
+    wifiGatewayNote: config.wifiGatewayNote || 'Đồng bộ qua Firebase RTDB',
+    servoAngles: config.servoAngles,
+    mq135BaselineAdc: config.mq135BaselineAdc,
+    mq135AlertThresholdAdc: config.mq135AlertThresholdAdc,
+    dhtTempOffset: config.dhtTempOffset,
+    dhtHumidityOffset: config.dhtHumidityOffset,
+    firmwareVersion: config.firmwareVersion,
+    lastSensorCheckAt: config.lastSensorCheckAt || '',
+    lastSensorCheckResult: config.lastSensorCheckResult || '',
+    lastMotorTestLevel: config.lastMotorTestLevel ?? 0,
+    lastMotorTestAt: config.lastMotorTestAt || '',
+    errorLogs: config.errorLogs.slice(0, 30),
+    updatedAt: now.toISOString(),
+  };
+
+  await set(ref(rtdb, `deviceConfig/${DEFAULT_DEVICE_ID}`), safeConfig);
+
+  if (commandAction) {
+    await set(ref(rtdb, `commands/device/${DEFAULT_DEVICE_ID}`), {
+      action: commandAction.type,
+      device_id: DEFAULT_DEVICE_ID,
+      timestamp: now.toISOString(),
+      servoAngles: config.servoAngles,
+      mq135BaselineAdc: config.mq135BaselineAdc,
+      mq135AlertThresholdAdc: config.mq135AlertThresholdAdc,
+      dhtTempOffset: config.dhtTempOffset,
+      dhtHumidityOffset: config.dhtHumidityOffset,
+      wifiSsid: config.wifiSsid,
+      ...(commandAction.wifiPassword ? { wifiPasswordUpdated: true } : {}),
+      ...(commandAction.motorLevel !== undefined
+        ? { testMotorLevel: commandAction.motorLevel }
+        : {}),
+    });
+  }
 }
 
 export async function writePillBoxToRtdb(
   doses: MedicationDose[],
-  deviceId = 'web-portal'
+  deviceId = DEFAULT_DEVICE_ID
 ): Promise<void> {
   await set(ref(rtdb, 'pillBox'), serializePillBoxToRtdb(doses, deviceId));
 }
@@ -200,7 +255,7 @@ export async function writeHardwareAlertToRtdb(payload: {
     category: payload.category || 'manual_sos',
     severity: payload.severity || 'critical',
     status: payload.status || (payload.isAlert ? 'new' : 'resolved'),
-    device_id: payload.device_id || 'esp32-smart-health-01',
+    device_id: payload.device_id || DEFAULT_DEVICE_ID,
     source: payload.source || 'web-sos',
     timestamp: formatClockTime(now),
     updatedAt: now.toISOString(),
@@ -213,7 +268,9 @@ export async function updateHardwareAlertStatusOnRtdb(
   const now = new Date();
   await update(ref(rtdb, 'alerts'), {
     status,
-    ...(status === 'resolved' ? { isAlert: false, resolvedAt: formatClockTime(now) } : {}),
+    ...(status === 'resolved'
+      ? { isAlert: false, resolvedAt: formatClockTime(now) }
+      : {}),
     updatedAt: now.toISOString(),
   });
 }
@@ -233,14 +290,13 @@ export async function writeHistoryLogToRtdb(entry: {
   type: string;
   summary: string;
   details: string;
-  mode: string;
   device_id: string;
   source: string;
   timestamp: string;
 }): Promise<void> {
   await push(ref(rtdb, 'history/logs'), {
     ...entry,
+    mode: 'REAL',
     createdAtIso: new Date().toISOString(),
   });
 }
-

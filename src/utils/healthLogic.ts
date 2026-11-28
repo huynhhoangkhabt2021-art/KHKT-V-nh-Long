@@ -348,10 +348,33 @@ export function normalizeDocCategoryLabel(
   }
 }
 
+export function createDefaultGeneralSettings(): import('../types/health').GeneralAppSettings {
+  return {
+    volume: 85,
+    soundAlertsEnabled: true,
+    browserNotificationsEnabled: false,
+  };
+}
+
+export function createDefaultAdminHardwareConfig(): import('../types/health').AdminHardwareConfig {
+  return {
+    deviceId: 'SMART_HEALTHCARE_01',
+    wifiSsid: '',
+    wifiGatewayNote: 'Đồng bộ qua Firebase Realtime Database',
+    servoAngles: [0, 45, 90, 135],
+    mq135BaselineAdc: 650,
+    mq135AlertThresholdAdc: 1750,
+    dhtTempOffset: 0,
+    dhtHumidityOffset: 0,
+    firmwareVersion: 'SMART_HEALTHCARE_01 v1.0',
+    errorLogs: [],
+  };
+}
+
 export function createSeedSmartHealthState(now: Date = new Date()): SmartHealthState {
   const nowTime = formatClockTime(now);
   const initialEnv: EnvironmentReading = {
-    device_id: 'esp32-smart-health-01',
+    device_id: 'SMART_HEALTHCARE_01',
     aqi: 0,
     mq135Adc: 0,
     mq135Ppm: 0,
@@ -360,6 +383,9 @@ export function createSeedSmartHealthState(now: Date = new Date()): SmartHealthS
     humidity: 0,
     fanLevel: 0,
     fanMode: 'auto',
+    fanRequestedLevel: 0,
+    fanDriverReady: false,
+    fanActualLevel: null,
     fanSpeed: 0,
     source: 'firebase-rtdb',
     updatedAt: nowTime,
@@ -379,9 +405,10 @@ export function createSeedSmartHealthState(now: Date = new Date()): SmartHealthS
         dosageNote: '1 viên với 150ml nước ấm',
         preMealNote: 'Uống trước ăn sáng 30 phút',
         servoAngle: 0,
-        dispenseState: 'waiting',
+        dispenseState: 'WAITING',
         taken: false,
         alarmActive: false,
+        device_id: 'SMART_HEALTHCARE_01',
       },
       {
         id: 'tray-2',
@@ -393,9 +420,10 @@ export function createSeedSmartHealthState(now: Date = new Date()): SmartHealthS
         dosageNote: '1 viên đúng cữ trưa',
         preMealNote: 'Ăn no trước khi uống thuốc',
         servoAngle: 45,
-        dispenseState: 'waiting',
+        dispenseState: 'WAITING',
         taken: false,
         alarmActive: false,
+        device_id: 'SMART_HEALTHCARE_01',
       },
       {
         id: 'tray-3',
@@ -407,9 +435,10 @@ export function createSeedSmartHealthState(now: Date = new Date()): SmartHealthS
         dosageNote: '1 viên buổi chiều',
         preMealNote: 'Đo đường huyết & ăn nhẹ trước khi uống',
         servoAngle: 90,
-        dispenseState: 'waiting',
+        dispenseState: 'WAITING',
         taken: false,
         alarmActive: false,
+        device_id: 'SMART_HEALTHCARE_01',
       },
       {
         id: 'tray-4',
@@ -421,9 +450,10 @@ export function createSeedSmartHealthState(now: Date = new Date()): SmartHealthS
         dosageNote: '1 viên buổi tối',
         preMealNote: 'Tránh uống trà đậm hoặc cà phê trước khi uống',
         servoAngle: 135,
-        dispenseState: 'waiting',
+        dispenseState: 'WAITING',
         taken: false,
         alarmActive: false,
+        device_id: 'SMART_HEALTHCARE_01',
       },
     ],
     sosContacts: [],
@@ -439,6 +469,8 @@ export function createSeedSmartHealthState(now: Date = new Date()): SmartHealthS
     customDocs: [],
     familyAlerts: [],
     pendingEsp32Commands: [],
+    generalSettings: createDefaultGeneralSettings(),
+    adminHardwareConfig: createDefaultAdminHardwareConfig(),
     esp32LastSeen: null,
     setupCompleted: true,
   };
@@ -450,15 +482,16 @@ export function buildLocalDoctorReply(
   purifier: AutoPurifierStatus,
   options?: {
     dataMode?: DataMode;
+    hasLiveData?: boolean;
     isEsp32Online?: boolean;
   }
 ): string {
   const q = question.toLowerCase();
-  const modeNote =
-    options?.dataMode === 'SIMULATION'
-      ? '\n[Lưu ý chế độ: Hệ thống đang bật dữ liệu MÔ PHỎNG (SIMULATION) để trình diễn — không phải số đo thật của người bệnh.]'
-      : options?.dataMode === 'REAL' && options?.isEsp32Online === false
-        ? '\n[Lưu ý kết nối: Mạch ESP32 hiện đang OFFLINE nên chưa có chỉ số cảm biến trực tiếp mới nhất.]'
+  const waitingOrOffline =
+    options?.hasLiveData === false
+      ? '\n[Lưu ý thiết bị: Hệ thống đang chờ dữ liệu đầu tiên từ thiết bị SMART_HEALTHCARE_01 qua Firebase.]'
+      : options?.isEsp32Online === false
+        ? '\n[Lưu ý kết nối: Thiết bị SMART_HEALTHCARE_01 hiện đang OFFLINE nên chưa có chỉ số cảm biến trực tiếp mới nhất.]'
         : '';
 
   if (
@@ -469,9 +502,9 @@ export function buildLocalDoctorReply(
     q.includes('uống thêm viên')
   ) {
     return [
-      `Trợ lý AI chỉ hỗ trợ giải thích thông tin sức khỏe thường thức, KHÔNG tự chẩn đoán bệnh và KHÔNG được phép kê đơn hay thay đổi liều thuốc của bác.${modeNote}`,
+      `Trợ lý sức khỏe chỉ hỗ trợ giải thích thông tin sức khỏe thường thức mang tính tham khảo, KHÔNG chẩn đoán bệnh và KHÔNG được phép kê đơn hay thay đổi liều thuốc của bác.${waitingOrOffline}`,
       '1. Bác hãy tiếp tục tuân thủ đúng số lượng viên và giờ uống đã được bác sĩ điều trị chỉ định trên từng khay.',
-      '2. Nếu cảm thấy chưa đỡ hoặc có tác dụng phụ sau khi uống thuốc, hãy liên hệ trực tiếp bác sĩ hoặc cơ sở y tế gần nhất trước khi điều chỉnh bất kỳ viên thuốc nào.',
+      '2. Nếu cảm thấy chưa đỡ hoặc có dấu hiệu bất thường sau khi uống thuốc, hãy liên hệ trực tiếp bác sĩ hoặc cơ sở y tế gần nhất trước khi điều chỉnh bất kỳ viên thuốc nào.',
     ].join('\n');
   }
 
@@ -483,7 +516,7 @@ export function buildLocalDoctorReply(
     q.includes('choáng')
   ) {
     return [
-      `Với tình trạng đang hơi mệt, chóng mặt kèm bệnh nền huyết áp cao, bác cần thực hiện các bước an toàn sau (thông tin tham khảo, không thay thế chẩn đoán bác sĩ):${modeNote}`,
+      `Với tình trạng đang hơi mệt, chóng mặt kèm bệnh nền huyết áp cao, bác cần thực hiện các bước an toàn sau (thông tin chỉ mang tính chất tham khảo, không thay thế chẩn đoán bác sĩ):${waitingOrOffline}`,
       '1. Ngồi hoặc nằm nghỉ ngay tại chỗ an toàn, kê đầu hơi cao và thả lỏng, tuyệt đối không đứng dậy đột ngột để tránh té ngã.',
       '2. Nếu có máy đo huyết áp tại nhà, nhờ người thân đo lại ngay sau khi nghỉ 5 phút và thở chậm sâu.',
       '3. Không tự ý uống thêm hoặc tăng gấp đôi liều thuốc huyết áp khi chưa có chỉ định của bác sĩ.',
@@ -493,7 +526,7 @@ export function buildLocalDoctorReply(
 
   if (q.includes('khó thở') || q.includes('đau ngực') || q.includes('tức ngực') || q.includes('tim')) {
     return [
-      `Khi thấy tức ngực hoặc khó thở, bác nên xử trí ngay:${modeNote}`,
+      `Khi thấy tức ngực hoặc khó thở, bác nên xử trí ngay (thông tin tham khảo):${waitingOrOffline}`,
       '1. Dừng mọi hoạt động, ngồi thẳng hoặc tựa lưng góc 45–60 độ nơi thoáng khí, nới lỏng cổ áo.',
       '2. Tập thở chúm môi nhẹ nhàng (hít vào bằng mũi 2 giây, thổi nhẹ ra qua miệng 4 giây).',
       '3. Báo ngay cho người thân bên cạnh. Nếu cơn đau ngực lan lên vai/cổ, vã mồ hôi lạnh hoặc khó thở tăng sau 5 phút, hãy bấm nút SOS / gọi 115 ngay lập tức.',
@@ -502,7 +535,7 @@ export function buildLocalDoctorReply(
 
   if (q.includes('đường huyết') || q.includes('tiểu đường') || q.includes('run tay') || q.includes('vã mồ hôi')) {
     return [
-      `Khi có biểu hiện mệt, run tay, vã mồ hôi ở người bệnh tiểu đường:${modeNote}`,
+      `Khi có biểu hiện mệt, run tay, vã mồ hôi ở người bệnh tiểu đường (thông tin tham khảo):${waitingOrOffline}`,
       '1. Ngồi yên xuống ngay và đo đường huyết mao mạch nếu có máy.',
       '2. Nếu vẫn tỉnh táo hoàn toàn, có thể uống nửa cốc nước đường ấm hoặc 3–4 viên kẹo đường theo quy tắc 15–15, sau 15 phút kiểm tra lại.',
       '3. Không tự ý uống thêm hoặc đổi liều thuốc tiểu đường lúc đang mệt lả. Nếu có dấu hiệu lơ mơ, gọi ngay người thân và cấp cứu 115.',
@@ -512,43 +545,47 @@ export function buildLocalDoctorReply(
   if (q.includes('cảm biến') || q.includes('mq-135') || q.includes('mq135') || q.includes('dht22') || q.includes('adc') || q.includes('quạt')) {
     const adcValue = env.mq135Adc ?? 0;
     const readingLine =
-      options?.dataMode === 'REAL' && options?.isEsp32Online === false
-        ? 'Mạch ESP32 đang OFFLINE nên hệ thống không hiển thị số đo trực tiếp cũ.'
-        : `Chỉ số hiện ghi nhận: DHT22 nhiệt độ ${env.temperature.toFixed(1)}°C, độ ẩm ${env.humidity}%, MQ-135 đạt ${adcValue} ADC (${env.aqi} AQI), quạt đang ở "${purifier.levelLabel}".`;
+      options?.hasLiveData === false
+        ? 'Thiết bị SMART_HEALTHCARE_01 đang chờ gói dữ liệu đầu tiên từ Firebase.'
+        : options?.isEsp32Online === false
+          ? 'Thiết bị SMART_HEALTHCARE_01 đang OFFLINE nên hệ thống không hiển thị số đo trực tiếp cũ.'
+          : `Chỉ số hiện ghi nhận: DHT22 nhiệt độ ${env.temperature.toFixed(1)}°C, độ ẩm ${env.humidity}%, MQ-135 đạt ${adcValue} ADC, quạt đang ở "${purifier.levelLabel}".`;
     return [
-      `Giải thích cảm biến môi trường trong thiết bị SMART HEALTHCARE:${modeNote}`,
+      `Giải thích cảm biến môi trường trong thiết bị SMART HEALTHCARE:${waitingOrOffline}`,
       `1. ${readingLine}`,
       '2. DHT22 đo nhiệt độ (°C) và độ ẩm (%) phòng; ngưỡng dễ chịu cho người cao tuổi thường khoảng 24–28°C và độ ẩm 45–65%.',
-      '3. MQ-135 đo tín hiệu khí/mùi/khói tổng hợp theo đơn vị ADC (0–4095) — không phải cảm biến đo bụi mịn PM2.5; quạt lọc có 3 mức (Mức 1 nhẹ, Mức 2 vừa, Mức 3 tối đa).',
+      '3. MQ-135 đo tín hiệu khí/mùi/khói tổng hợp theo đơn vị ADC (0–4095) — không phải cảm biến đo bụi mịn PM2.5; quạt lọc có 3 mức (Thấp, Trung bình, Cao) và chỉ xác nhận đang chạy khi driver động cơ phản hồi sẵn sàng.',
     ].join('\n');
   }
 
   if (q.includes('khay') || q.includes('thuốc') || q.includes('hướng dẫn dùng') || q.includes('cách dùng') || q.includes('hồng ngoại')) {
     return [
-      `Hướng dẫn sử dụng hộp thuốc thông minh 4 khay (Sáng – Trưa – Chiều – Tối):${modeNote}`,
+      `Hướng dẫn sử dụng hộp thuốc thông minh 4 khay (Sáng – Trưa – Chiều – Tối):${waitingOrOffline}`,
       '1. Đến giờ cài đặt, khay Servo tự đẩy ra ("Đã phát"), bật đèn LED và phát loa nhắc uống thuốc.',
-      '2. Cần phân biệt: "Đã phát" nghĩa là máy mới đẩy khay thuốc ra; chỉ khi cảm biến hồng ngoại ghi nhận đã lấy thuốc hoặc người chăm sóc bấm xác nhận thì mới tính là "Đã xác nhận uống".',
+      '2. Cảm biến hồng ngoại xác nhận thuốc đã rời khay ở mức phần cứng ("Đã phát"). Để hoàn tất trạng thái "Đã xác nhận uống", người cao tuổi hoặc người chăm sóc cần bấm nút xác nhận đã uống thuốc.',
       '3. Luôn đọc kỹ ghi chú trước khi uống (trước/sau ăn) và không tự ý thay đổi liều lượng khi chưa hỏi bác sĩ.',
     ].join('\n');
   }
 
   if (q.includes('không khí') || q.includes('ô nhiễm') || q.includes('nhiệt độ') || q.includes('lọc') || q.includes('aqi')) {
     const envSummary =
-      options?.dataMode === 'REAL' && options?.isEsp32Online === false
-        ? 'Mạch ESP32 đang OFFLINE, bác vui lòng kiểm tra lại nguồn/Wi-Fi của thiết bị để xem số đo thực tế mới nhất.'
-        : `Chỉ số phòng đang xem: MQ-135 ${env.mq135Adc ?? 0} ADC (${env.aqi} AQI), nhiệt độ ${env.temperature.toFixed(1)}°C, độ ẩm ${env.humidity}%, quạt "${purifier.levelLabel}".`;
+      options?.hasLiveData === false
+        ? 'Thiết bị SMART_HEALTHCARE_01 đang chờ dữ liệu từ phần cứng.'
+        : options?.isEsp32Online === false
+          ? 'Thiết bị SMART_HEALTHCARE_01 đang OFFLINE, bác vui lòng kiểm tra lại nguồn hoặc Wi-Fi của thiết bị.'
+          : `Chỉ số phòng hiện tại: MQ-135 ${env.mq135Adc ?? 0} ADC, nhiệt độ ${env.temperature.toFixed(1)}°C, độ ẩm ${env.humidity}%, quạt "${purifier.levelLabel}".`;
     return [
-      `${envSummary}${modeNote}`,
-      '1. Khi tín hiệu MQ-135 tăng cao, quạt lọc sẽ tự động tăng công suất (Mức 1 -> 2 -> 3) hoặc quản trị viên có thể chỉnh mức quạt phù hợp.',
+      `${envSummary}${waitingOrOffline}`,
+      '1. Ở chế độ TỰ ĐỘNG, khi tín hiệu MQ-135 tăng cao, quạt lọc sẽ tự điều chỉnh qua 3 mức (Thấp, Trung bình, Cao). Quản trị viên có thể chuyển chế độ Thủ công khi cần.',
       '2. Giữ nhiệt độ phòng khoảng 24–28°C và mở thông thoáng nếu phòng bí khí hoặc có mùi nấu nướng.',
     ].join('\n');
   }
 
   return [
-    `Trợ lý AI đã ghi nhận câu hỏi "${question}" (chỉ mang tính chất tham khảo, không thay thế chẩn đoán hay đơn thuốc của bác sĩ):${modeNote}`,
+    `Trợ lý sức khỏe đã ghi nhận câu hỏi "${question}" (thông tin chỉ mang tính chất tham khảo, không thay thế chẩn đoán hay đơn thuốc của bác sĩ):${waitingOrOffline}`,
     '1. Nếu bác đang thấy mệt, hãy ngồi hoặc nằm nghỉ ở nơi thoáng mát, uống từng ngụm nước ấm nhỏ.',
     '2. Kiểm tra lại huyết áp (nếu có máy), xem lịch uống thuốc 4 khay hôm nay và nhờ người thân theo dõi cùng.',
-    '3. Nếu có triệu chứng bất thường kéo dài hoặc nặng hơn (đau ngực, khó thở, chóng mặt nhiều), hãy bấm SOS hoặc gọi 115 ngay.',
+    '3. Nếu có triệu chứng bất thường kéo dài hoặc nặng hơn (đau ngực, khó thở, chóng mặt nhiều), hãy bấm nút Cấp cứu SOS hoặc gọi 115 ngay.',
   ].join('\n');
 }
 

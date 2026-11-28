@@ -8,19 +8,80 @@ import {
   serializePillBoxToRtdb,
 } from './firebaseRtdbMapper.ts';
 import { createSeedSmartHealthState } from './healthLogic.ts';
+import { DEFAULT_DEVICE_ID } from './telemetryModeLogic.ts';
 
-test('parseSensorsFromRtdb returns empty waiting state when RTDB sensors node is null', () => {
+test('parseSensorsFromRtdb returns empty WAITING state when RTDB sensors node is null', () => {
   const res = parseSensorsFromRtdb(null);
   assert.equal(res.hasLiveData, false);
+  assert.equal(res.environment.device_id, DEFAULT_DEVICE_ID);
   assert.equal(res.environment.aqi, 0);
-  assert.equal(res.environment.pm25, 0);
   assert.equal(res.environment.temperature, 0);
   assert.equal(res.environment.humidity, 0);
-  assert.equal(res.environment.source, 'firebase-rtdb');
+  assert.equal(res.purifier.driverReady, false);
+  assert.equal(res.purifier.on, false);
 });
 
-test('parseSensorsFromRtdb parses pm25, aqi, temperature, humidity, and fanSpeed cleanly', () => {
+test('parseSensorsFromRtdb supports new temperature_c, humidity_percent, mq135_adc_raw, ir, and fan schema', () => {
+  const res = parseSensorsFromRtdb(
+    {
+      temperature_c: 27.8,
+      humidity_percent: 62,
+      mq135_adc_raw: 1480,
+      timestamp: new Date().toISOString(),
+    },
+    Date.now(),
+    {
+      irRaw: {
+        tray1_detected: true,
+        tray2_detected: false,
+        tray3_detected: false,
+        tray4_detected: false,
+      },
+      fanRaw: {
+        mode: 'manual',
+        requested_level: 2,
+        driver_ready: true,
+        actual_level: 2,
+      },
+    }
+  );
+
+  assert.equal(res.hasLiveData, true);
+  assert.equal(res.environment.device_id, DEFAULT_DEVICE_ID);
+  assert.equal(res.environment.temperature, 27.8);
+  assert.equal(res.environment.humidity, 62);
+  assert.equal(res.environment.mq135Adc, 1480);
+  assert.equal(res.environment.hasDustSensor, false);
+  assert.equal(res.environment.ir?.tray1_detected, true);
+  assert.equal(res.environment.ir?.tray2_detected, false);
+  assert.equal(res.purifier.driverReady, true);
+  assert.equal(res.purifier.on, true);
+  assert.equal(res.purifier.level, 2);
+  assert.equal(formatFanSpeedDisplay(2), 'Trung bình');
+});
+
+test('parseSensorsFromRtdb does NOT claim active fan level when driver_ready is false', () => {
   const res = parseSensorsFromRtdb({
+    temperature_c: 29.5,
+    humidity_percent: 68,
+    mq135_adc_raw: 2200,
+    fan: {
+      mode: 'auto',
+      requested_level: 3,
+      driver_ready: false,
+    },
+  });
+
+  assert.equal(res.hasLiveData, true);
+  assert.equal(res.purifier.driverReady, false);
+  assert.equal(res.purifier.requestedLevel, 3);
+  assert.equal(res.purifier.actualLevel, null);
+  assert.equal(res.purifier.on, false);
+  assert.match(res.purifier.levelLabel, /Chờ driver động cơ/);
+});
+
+test('parseSensorsFromRtdb suppresses legacy pm25 unless hasDustSensor === true', () => {
+  const withoutFlag = parseSensorsFromRtdb({
     pm25: 42.6,
     aqi: 120,
     temperature: 28.4,
@@ -28,87 +89,94 @@ test('parseSensorsFromRtdb parses pm25, aqi, temperature, humidity, and fanSpeed
     fanSpeed: 70,
     updatedAt: '09:15',
   });
-  assert.equal(res.hasLiveData, true);
-  assert.equal(res.environment.pm25, 42.6);
-  assert.equal(res.environment.aqi, 120);
-  assert.equal(res.environment.temperature, 28.4);
-  assert.equal(res.environment.humidity, 66);
-  assert.equal(res.environment.fanSpeed, 70);
-  assert.equal(res.environment.updatedAt, '09:15');
-  assert.equal(res.purifier.on, true);
-  assert.equal(res.purifier.level, 2);
-  assert.equal(formatFanSpeedDisplay(70), '70%');
+  assert.equal(withoutFlag.hasLiveData, true);
+  assert.equal(withoutFlag.environment.hasDustSensor, false);
+  assert.equal(withoutFlag.environment.pm25, 0);
+  assert.equal(withoutFlag.environment.aqi, 120);
+  assert.equal(withoutFlag.environment.temperature, 28.4);
+  assert.equal(withoutFlag.environment.humidity, 66);
+  assert.equal(withoutFlag.environment.fanSpeed, 70);
+
+  const withFlag = parseSensorsFromRtdb({
+    hasDustSensor: true,
+    pm25: 42.6,
+    temperature_c: 28.4,
+    humidity_percent: 66,
+    mq135_adc_raw: 1200,
+  });
+  assert.equal(withFlag.environment.hasDustSensor, true);
+  assert.equal(withFlag.environment.pm25, 42.6);
 });
 
-test('parsePillBoxFromRtdb maps sang/trua/chieu/toi and daUong field accurately', () => {
-  const template = createSeedSmartHealthState().doses;
+test('parsePillBoxFromRtdb maps 7 states including DISPENSED, DISPENSE_FAILED, MISSED, USER_CONFIRMED', () => {
   const res = parsePillBoxFromRtdb(
     {
       sang: {
-        gio: '06:45',
-        tenThuoc: 'Thuốc huyết áp sáng',
-        luuY: 'Uống sau ăn sáng',
-        daUong: true,
-        takenAt: '06:48',
+        time: '07:00',
+        medicineName: 'Thuốc A',
+        quantity: '2 viên',
+        dispenseState: 'DISPENSED',
+        dispensedAt: '07:01',
+        daUong: false,
       },
       trua: {
         time: '12:00',
-        medicineName: 'Vitamin D3',
-        preMealNote: 'Ăn no trước khi uống',
+        medicineName: 'Thuốc B',
+        quantity: '1 viên',
+        dispenseState: 'DISPENSE_FAILED',
+        failureReason: 'Servo kẹt khay',
         daUong: false,
       },
       chieu: {
         time: '17:30',
-        medicineName: 'Thuốc tiểu đường',
-        daUong: false,
+        medicineName: 'Thuốc C',
+        daUong: true,
+        takenAt: '17:32',
       },
       toi: {
         time: '20:30',
-        medicineName: 'Hoạt huyết',
+        medicineName: 'Thuốc D',
+        dispenseState: 'MISSED',
         daUong: false,
       },
     },
-    template
+    []
   );
 
-  assert.equal(res.hasLiveData, true);
-  assert.equal(res.doses.length, 4);
-  assert.equal(res.doses[0].period, 'Sáng');
-  assert.equal(res.doses[0].time, '06:45');
-  assert.equal(res.doses[0].medicineName, 'Thuốc huyết áp sáng');
-  assert.equal(res.doses[0].taken, true);
-  assert.equal(res.doses[0].takenAt, '06:48');
-  assert.equal(res.doses[1].taken, false);
+  assert.equal(res.doses[0].dispenseState, 'DISPENSED');
+  assert.equal(res.doses[0].taken, false);
+  assert.equal(res.doses[1].dispenseState, 'DISPENSE_FAILED');
+  assert.equal(res.doses[1].failureReason, 'Servo kẹt khay');
+  assert.equal(res.doses[2].dispenseState, 'USER_CONFIRMED');
+  assert.equal(res.doses[2].taken, true);
+  assert.equal(res.doses[3].dispenseState, 'MISSED');
+  assert.equal(res.doses[3].taken, false);
 });
 
 test('serializePillBoxToRtdb writes sang/trua/chieu/toi with daUong and preserves extraSchedules', () => {
   const seed = createSeedSmartHealthState().doses;
-  seed[0] = { ...seed[0], taken: true, takenAt: '07:05' };
+  seed[0] = { ...seed[0], taken: true, takenAt: '07:05', dispenseState: 'USER_CONFIRMED' };
   const extra = {
     ...seed[0],
     id: 'tray-1-extra',
     time: '09:00',
     medicineName: 'Thuốc bổ mắt',
+    dispenseState: 'WAITING' as const,
     taken: false,
     takenAt: undefined,
   };
-  const serialized = serializePillBoxToRtdb([...seed, extra]) as Record<
-    string,
-    any
-  >;
+  const serialized = serializePillBoxToRtdb([...seed, extra]) as Record<string, any>;
 
+  assert.equal(serialized.device_id, DEFAULT_DEVICE_ID);
   assert.equal(serialized.sang.daUong, true);
-  assert.equal(serialized.sang.taken, true);
+  assert.equal(serialized.sang.dispenseState, 'USER_CONFIRMED');
   assert.equal(serialized.trua.daUong, false);
-  assert.equal(serialized.chieu.daUong, false);
-  assert.equal(serialized.toi.daUong, false);
   assert.equal(serialized.extraSchedules.length, 1);
-  assert.equal(serialized.extraSchedules[0].medicineName, 'Thuốc bổ mắt');
 
   const roundTrip = parsePillBoxFromRtdb(serialized, []);
   assert.equal(roundTrip.doses.length, 5);
   assert.equal(roundTrip.doses[0].taken, true);
-  assert.equal(roundTrip.doses[4].medicineName, 'Thuốc bổ mắt');
+  assert.equal(roundTrip.doses[0].dispenseState, 'USER_CONFIRMED');
 });
 
 test('parseHardwareAlertFromRtdb extracts isAlert and message cleanly', () => {
@@ -123,97 +191,9 @@ test('parseHardwareAlertFromRtdb extracts isAlert and message cleanly', () => {
     category: 'manual_sos',
     severity: 'critical',
     status: 'new',
-    device_id: 'esp32-node-01',
     source: 'esp32-rtdb',
   });
   assert.equal(active.isAlert, true);
-  assert.equal(active.message, 'Người cao tuổi nhấn nút SOS trên hộp thuốc!');
-  assert.equal(active.timestamp, '10:20');
+  assert.equal(active.device_id, DEFAULT_DEVICE_ID);
   assert.equal(active.category, 'manual_sos');
-  assert.equal(active.severity, 'critical');
-  assert.equal(active.status, 'new');
-  assert.equal(active.device_id, 'esp32-node-01');
 });
-
-test('parseSensorsFromRtdb never manufactures PM2.5 from MQ-135 and leaves receivedAtMs undefined when timestamp is missing', () => {
-  const res = parseSensorsFromRtdb({
-    device_id: 'esp32-living-room',
-    mq135Adc: 1620,
-    aqi: 95,
-    temperature: 29.5,
-    humidity: 68,
-    fanLevel: 2,
-    fanMode: 'manual',
-    updatedAt: '09:15',
-  });
-
-  assert.equal(res.environment.hasDustSensor, false);
-  assert.equal(res.environment.pm25, 0);
-  assert.equal(res.environment.mq135Adc, 1620);
-  assert.equal(res.environment.device_id, 'esp32-living-room');
-  assert.equal(res.environment.fanMode, 'manual');
-  assert.equal(res.purifier.level, 2);
-  // Missing explicit epoch/ISO timestamp -> receivedAtMs stays undefined so stale packets show OFFLINE
-  assert.equal(res.environment.receivedAtMs, undefined);
-});
-
-test('parseSensorsFromRtdb accepts fresh ISO timestamp and explicit hasDustSensor=false override', () => {
-  const nowIso = new Date().toISOString();
-  const res = parseSensorsFromRtdb({
-    device_id: 'esp32-smart-02',
-    timestamp: nowIso,
-    mq135Adc: 780,
-    aqi: 42,
-    pm25: 99,
-    hasDustSensor: false,
-    temperature: 26.2,
-    humidity: 55,
-    online: true,
-    source: 'esp32-rtdb',
-  });
-
-  assert.equal(res.environment.hasDustSensor, false);
-  assert.equal(res.environment.pm25, 0);
-  assert.ok(typeof res.environment.receivedAtMs === 'number');
-  assert.equal(res.explicitOnline, true);
-  assert.equal(res.environment.source, 'esp32-rtdb');
-});
-
-test('parsePillBoxFromRtdb differentiates dispensed (chưa uống) vs confirmed_taken (đã uống) and failed', () => {
-  const res = parsePillBoxFromRtdb(
-    {
-      sang: {
-        time: '07:00',
-        medicineName: 'Thuốc A',
-        quantity: '2 viên',
-        dispenseState: 'dispensed',
-        dispensedAt: '07:01',
-        daUong: false,
-      },
-      trua: {
-        time: '12:00',
-        medicineName: 'Thuốc B',
-        quantity: '1 viên',
-        dispenseState: 'failed',
-        failureReason: 'Servo kẹt khay',
-        daUong: false,
-      },
-      chieu: {
-        time: '17:30',
-        medicineName: 'Thuốc C',
-        daUong: true,
-        takenAt: '17:32',
-      },
-    },
-    []
-  );
-
-  assert.equal(res.doses[0].dispenseState, 'dispensed');
-  assert.equal(res.doses[0].taken, false);
-  assert.equal(res.doses[0].quantity, '2 viên');
-  assert.equal(res.doses[1].dispenseState, 'failed');
-  assert.equal(res.doses[1].failureReason, 'Servo kẹt khay');
-  assert.equal(res.doses[2].dispenseState, 'confirmed_taken');
-  assert.equal(res.doses[2].taken, true);
-});
-

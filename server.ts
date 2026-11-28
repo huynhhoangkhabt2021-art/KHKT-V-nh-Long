@@ -22,6 +22,8 @@ import {
   buildHealthAlertSmsBody,
   buildLocalDoctorReply,
   computeAutoPurifierState,
+  createDefaultAdminHardwareConfig,
+  createDefaultGeneralSettings,
   createEmptyMedicalRecord,
   createSeedSmartHealthState,
   formatClockTime,
@@ -122,11 +124,33 @@ function loadPersistedData(): InternalPersistedData {
         if (!Array.isArray(parsed.publicState.familyAlerts)) {
           parsed.publicState.familyAlerts = [];
         }
-        parsed.publicState.doses = parsed.publicState.doses.map((d) => ({
-          ...d,
-          preMealNote: d.preMealNote ?? '',
-          alarmActive: Boolean(d.alarmActive),
-        }));
+        if (!parsed.publicState.generalSettings) {
+          parsed.publicState.generalSettings = createDefaultGeneralSettings();
+        }
+        if (!parsed.publicState.adminHardwareConfig) {
+          parsed.publicState.adminHardwareConfig = createDefaultAdminHardwareConfig();
+        }
+        parsed.publicState.doses = parsed.publicState.doses.map((d) => {
+          const rawState = String(d.dispenseState || '');
+          return {
+            ...d,
+            preMealNote: d.preMealNote ?? '',
+            dispenseState: d.taken
+              ? 'USER_CONFIRMED'
+              : rawState === 'confirmed_taken'
+                ? 'USER_CONFIRMED'
+                : rawState === 'failed'
+                  ? 'DISPENSE_FAILED'
+                  : rawState === 'dispensed'
+                    ? 'DISPENSED'
+                    : rawState === 'dispensing'
+                      ? 'DISPENSING'
+                      : rawState === 'due'
+                        ? 'MEDICINE_DUE'
+                        : d.dispenseState || 'WAITING',
+            alarmActive: Boolean(d.alarmActive),
+          };
+        });
         return parsed;
       }
     }
@@ -181,7 +205,7 @@ function getAuthenticatedUser(req: express.Request): AuthUser | null {
 
 function buildFallbackDoctorReply(
   question: string,
-  options?: { dataMode?: DataMode; isEsp32Online?: boolean }
+  options?: { dataMode?: DataMode; hasLiveData?: boolean; isEsp32Online?: boolean }
 ): string {
   return buildLocalDoctorReply(
     question,
@@ -479,12 +503,46 @@ async function startServer() {
             time: String(d.time || '07:00').trim(),
             servoAngle: Math.max(0, Math.min(180, Number(d.servoAngle) || 0)),
             dispenseState: d.taken
-              ? 'confirmed_taken'
-              : d.dispenseState || 'waiting',
+              ? 'USER_CONFIRMED'
+              : d.dispenseState || 'WAITING',
             taken: Boolean(d.taken),
             alarmActive: Boolean(d.alarmActive),
           };
         });
+    }
+
+    if (body.generalSettings && typeof body.generalSettings === 'object') {
+      const gs = body.generalSettings as Partial<
+        NonNullable<SmartHealthState['generalSettings']>
+      >;
+      db.publicState.generalSettings = {
+        volume: Math.max(0, Math.min(100, Number(gs.volume ?? 85))),
+        soundAlertsEnabled: gs.soundAlertsEnabled !== false,
+        browserNotificationsEnabled: Boolean(gs.browserNotificationsEnabled),
+      };
+    }
+
+    if (body.adminHardwareConfig && typeof body.adminHardwareConfig === 'object') {
+      const caller = getAuthenticatedUser(req);
+      if (!caller || caller.role !== 'admin') {
+        res.status(403).json({
+          error: 'Chỉ Quản trị viên (Admin) mới được phép thay đổi cấu hình phần cứng nâng cao.',
+        });
+        return;
+      }
+      const prev =
+        db.publicState.adminHardwareConfig || createDefaultAdminHardwareConfig();
+      const cfg = body.adminHardwareConfig as Partial<
+        NonNullable<SmartHealthState['adminHardwareConfig']>
+      >;
+      db.publicState.adminHardwareConfig = {
+        ...prev,
+        ...cfg,
+        deviceId: 'SMART_HEALTHCARE_01',
+        errorLogs: Array.isArray(cfg.errorLogs)
+          ? cfg.errorLogs.slice(0, 30)
+          : prev.errorLogs,
+      };
     }
 
     if (typeof body.setupCompleted === 'boolean') {
@@ -590,6 +648,8 @@ async function startServer() {
 
     const nowTime = formatClockTime(new Date());
     target.alarmActive = true;
+    target.dispenseState = 'DISPENSING';
+    target.dispensedAt = target.dispensedAt || nowTime;
 
     const cmd: Esp32PendingCommand = {
       id: `cmd-alarm-${Date.now()}`,
@@ -624,9 +684,10 @@ async function startServer() {
     }
 
     const nowTime = formatClockTime(new Date());
+    // IR obstacle detection confirms tray dispense (DISPENSED), NEVER USER_CONFIRMED
     target.alarmActive = false;
-    target.taken = true;
-    target.takenAt = nowTime;
+    target.dispenseState = 'DISPENSED';
+    target.dispensedAt = target.dispensedAt || nowTime;
     target.irClearedAt = nowTime;
 
     const stopCmd: Esp32PendingCommand = {
@@ -659,7 +720,7 @@ async function startServer() {
     }
     if (target.taken) {
       res.status(409).json({
-        error: `Khay ${target.trayNumber} đã được mở uống lúc ${target.takenAt || 'trước đó'}.`,
+        error: `Khay ${target.trayNumber} đã được xác nhận uống lúc ${target.takenAt || 'trước đó'}.`,
         state: toPublicState(),
       });
       return;
@@ -668,16 +729,17 @@ async function startServer() {
     const nowTime = formatClockTime(new Date());
     target.taken = true;
     target.takenAt = nowTime;
+    target.dispenseState = 'USER_CONFIRMED';
     target.alarmActive = false;
 
     const cmd: Esp32PendingCommand = {
-      id: `cmd-${Date.now()}`,
-      type: 'OPEN_TRAY',
+      id: `cmd-confirm-${Date.now()}`,
+      type: 'STOP_ALARM',
       trayNumber: target.trayNumber,
-      servoAngle: target.servoAngle,
+      servoAngle: 0,
       medicineName: target.medicineName,
-      ledOn: true,
-      audioAlert: true,
+      ledOn: false,
+      audioAlert: false,
       createdAt: nowTime,
     };
     db.publicState.pendingEsp32Commands = [
@@ -694,6 +756,9 @@ async function startServer() {
       ...d,
       taken: false,
       takenAt: undefined,
+      dispensedAt: undefined,
+      dispenseState: 'WAITING',
+      failureReason: undefined,
       alarmActive: false,
       irClearedAt: undefined,
     }));
@@ -952,13 +1017,14 @@ async function startServer() {
     res.json({ ok: true, state: toPublicState() });
   });
 
-  // ---- Doctor AI (MQ-135, DHT22, Device Usage & Safe General Health Guidance) ----
+  // ---- Health Assistant (Trợ lý sức khỏe - Reference Guidance Only) ----
   app.post('/api/doctor/ask', async (req, res) => {
     const body = req.body ?? {};
     const question = String(body.question || '').trim();
-    const dataMode: DataMode = body.dataMode === 'SIMULATION' ? 'SIMULATION' : 'REAL';
+    const hasLiveData =
+      typeof body.hasLiveData === 'boolean' ? body.hasLiveData : true;
     const isEsp32Online =
-      typeof body.isEsp32Online === 'boolean' ? body.isEsp32Online : true;
+      typeof body.isEsp32Online === 'boolean' ? body.isEsp32Online : false;
 
     if (!question) {
       res.status(400).json({
@@ -982,7 +1048,7 @@ async function startServer() {
     );
     const aqiVal = Number(sensorCtx.aqi ?? db.publicState.environment.aqi ?? 0);
     const fanLabel = String(
-      sensorCtx.fanLabel || db.publicState.purifier.levelLabel || 'Đang nghỉ'
+      sensorCtx.fanLabel || db.publicState.purifier.levelLabel || 'Chưa xác nhận'
     );
     const traySummary =
       typeof body.trayContext === 'string' && body.trayContext.trim()
@@ -990,14 +1056,18 @@ async function startServer() {
         : db.publicState.doses
             .map(
               (d) =>
-                `Khay ${d.trayNumber} (${d.time} ${d.period}): ${d.medicineName} (${d.quantity || '1 viên'}) - ${d.taken ? 'Đã uống' : 'Chưa uống'}`
+                `Khay ${d.trayNumber} (${d.time} ${d.period}): ${d.medicineName} (${d.quantity || '1 viên'}) - ${d.taken ? 'USER_CONFIRMED' : d.dispenseState || 'WAITING'}`
             )
             .join('; ');
 
     const apiKey = process.env.GEMINI_API_KEY;
     if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
       res.json({
-        answer: buildFallbackDoctorReply(question, { dataMode, isEsp32Online }),
+        answer: buildFallbackDoctorReply(question, {
+          dataMode: 'REAL',
+          hasLiveData,
+          isEsp32Online,
+        }),
         source: 'local',
       });
       return;
@@ -1013,16 +1083,15 @@ async function startServer() {
         },
       });
 
-      const modeDescriptor =
-        dataMode === 'SIMULATION'
-          ? 'CHẾ ĐỘ ĐANG XEM: SIMULATION (Dữ liệu mô phỏng trình diễn — TUYỆT ĐỐI KHÔNG coi là dữ liệu bệnh nhân hay môi trường thật).'
-          : isEsp32Online
-            ? 'CHẾ ĐỘ ĐANG XEM: REAL (ESP32 đang ONLINE).'
-            : 'CHẾ ĐỘ ĐANG XEM: REAL nhưng ESP32 đang OFFLINE — không có dữ liệu cảm biến trực tiếp hiện tại.';
+      const modeDescriptor = !hasLiveData
+        ? 'THIẾT BỊ SMART_HEALTHCARE_01: Đang chờ gói dữ liệu đầu tiên từ Firebase.'
+        : isEsp32Online
+          ? 'THIẾT BỊ SMART_HEALTHCARE_01: Đang ONLINE thời gian thực.'
+          : 'THIẾT BỊ SMART_HEALTHCARE_01: Đang OFFLINE — không có dữ liệu cảm biến trực tiếp hiện tại.';
 
       const telemetryLine =
-        dataMode === 'REAL' && !isEsp32Online
-          ? 'Không có chỉ số cảm biến trực tiếp vì ESP32 đang OFFLINE.'
+        !hasLiveData || !isEsp32Online
+          ? 'Không có chỉ số cảm biến trực tiếp hiện tại.'
           : `DHT22: ${tempVal}°C, độ ẩm ${humVal}%; MQ-135: ${adcVal} ADC (${aqiVal} AQI); Quạt lọc: ${fanLabel}.`;
 
       const response = await Promise.race([
@@ -1032,14 +1101,13 @@ async function startServer() {
           config: {
             thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
             systemInstruction: [
-              'Bạn là Trợ lý Y tế & Thiết bị gia đình SMART HEALTHCARE dành cho người cao tuổi Việt Nam và người chăm sóc.',
-              'Nhiệm vụ chính: (1) Giải thích dễ hiểu các chỉ số môi trường DHT22 (nhiệt độ °C, độ ẩm %), MQ-135 (tín hiệu khí/mùi theo ADC 0-4095, KHÔNG phải cảm biến bụi PM2.5) và trạng thái quạt 3 mức; (2) Hướng dẫn cách sử dụng hộp 4 khay thuốc, cảm biến hồng ngoại xác nhận đã uống, nút SOS; (3) Giải đáp thắc mắc sức khỏe thường thức đúng trọng tâm.',
+              'Bạn là Trợ lý sức khỏe gia đình SMART HEALTHCARE dành cho người cao tuổi Việt Nam và người chăm sóc.',
+              'Nhiệm vụ chính: (1) Giải thích dễ hiểu các chỉ số môi trường DHT22 (nhiệt độ °C, độ ẩm %), MQ-135 (tín hiệu khí/mùi theo ADC 0-4095, KHÔNG phải cảm biến bụi PM2.5) và trạng thái quạt 3 mức (Thấp, Trung bình, Cao); (2) Hướng dẫn cách sử dụng hộp 4 khay thuốc và phân biệt trạng thái "Đã phát" qua cảm biến hồng ngoại với "Đã xác nhận uống", nút SOS; (3) Giải đáp thắc mắc sức khỏe thường thức đúng trọng tâm.',
               'QUY TẮC AN TOÀN BẮT BUỘC:',
               '- TUYỆT ĐỐI KHÔNG tự chẩn đoán bệnh thay bác sĩ và KHÔNG kê đơn hay tự ý khuyên thay đổi/tăng/giảm liều thuốc.',
-              '- Nếu chế độ đang xem là SIMULATION, BẮT BUỘC nhắc rõ ràng rằng các số liệu đang hiển thị chỉ là dữ liệu MÔ PHỎNG để trình diễn, không phải số đo thật của bệnh nhân.',
-              '- Nếu ESP32 đang OFFLINE ở chế độ REAL, không suy diễn chỉ số cũ như dữ liệu trực tiếp.',
+              '- Nếu thiết bị chưa có dữ liệu hoặc đang OFFLINE, không suy diễn chỉ số cũ như dữ liệu trực tiếp.',
               '- Luôn nhấn mạnh thông tin chỉ mang tính chất tham khảo và khuyên liên hệ bác sĩ/115 khi có triệu chứng nguy hiểm.',
-              '- Dùng tiếng Việt ấm áp, kính trọng (xưng "trợ lý" hoặc "bác sĩ AI", gọi "bác"), trình bày 3-5 ý rõ ràng, KHÔNG dùng ký tự markdown (*, #, `).',
+              '- Dùng tiếng Việt ấm áp, kính trọng (xưng "Trợ lý sức khỏe", gọi "bác"), trình bày 3-5 ý rõ ràng, KHÔNG dùng ký tự markdown (*, #, `).',
             ].join('\n'),
           },
         }),
@@ -1053,13 +1121,21 @@ async function startServer() {
       res.json({
         answer:
           cleanText ||
-          buildFallbackDoctorReply(question, { dataMode, isEsp32Online }),
+          buildFallbackDoctorReply(question, {
+            dataMode: 'REAL',
+            hasLiveData,
+            isEsp32Online,
+          }),
         source: cleanText ? 'gemini' : 'fallback',
       });
     } catch (err) {
-      console.error('Gemini Doctor AI error:', err);
+      console.error('Gemini Assistant error:', err);
       res.json({
-        answer: buildFallbackDoctorReply(question, { dataMode, isEsp32Online }),
+        answer: buildFallbackDoctorReply(question, {
+          dataMode: 'REAL',
+          hasLiveData,
+          isEsp32Online,
+        }),
         source: 'fallback',
       });
     }

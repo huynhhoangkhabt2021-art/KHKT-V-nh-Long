@@ -1,4 +1,5 @@
 import type {
+  AdminHardwareConfig,
   AlertCategory,
   AlertStatus,
   AutoPurifierStatus,
@@ -7,18 +8,24 @@ import type {
   ExtraSensorReading,
   FanMode,
   HardwareAlertState,
+  HardwareErrorLogEntry,
+  IrTraySensors,
   MedicationDispenseState,
   MedicationDose,
   PurifierLevel,
 } from '../types/health';
 import {
   computeAutoPurifierState,
+  createDefaultAdminHardwareConfig,
   formatClockTime,
   getTrayNumberForPeriod,
 } from './healthLogic';
 import {
+  DEFAULT_DEVICE_ID,
+  FAN_LEVEL_NAMES,
   parseTimestampToEpochMs,
   resolveEffectiveDispenseState,
+  resolveFanDriverStatus,
 } from './telemetryModeLogic';
 
 const PERIOD_KEY_MAP: Record<string, DayPeriod> = {
@@ -56,109 +63,112 @@ function toFiniteNumber(val: unknown, fallback = 0): number {
   return Number.isFinite(n) ? n : fallback;
 }
 
+function toPurifierLevel(val: unknown, fallback: PurifierLevel = 0): PurifierLevel {
+  const n = Number(val);
+  if (n === 0 || n === 1 || n === 2 || n === 3) return n as PurifierLevel;
+  return fallback;
+}
+
 export function formatFanSpeedDisplay(
   fanSpeed: number | string | undefined
 ): string {
   if (fanSpeed === undefined || fanSpeed === null || fanSpeed === '') {
-    return '0%';
+    return 'Chưa xác nhận';
   }
   if (typeof fanSpeed === 'number') {
     if (fanSpeed <= 3 && fanSpeed >= 0 && Number.isInteger(fanSpeed)) {
-      if (fanSpeed === 0) return 'Tắt (0)';
-      if (fanSpeed === 1) return 'Mức 1 (35%)';
-      if (fanSpeed === 2) return 'Mức 2 (65%)';
-      return 'Mức 3 (100%)';
+      return FAN_LEVEL_NAMES[fanSpeed as PurifierLevel];
     }
     return `${Math.max(0, Math.min(100, Math.round(fanSpeed)))}%`;
   }
   return String(fanSpeed).trim();
 }
 
-function derivePurifierFromFanSpeed(
-  fanSpeed: unknown,
-  aqi: number,
-  temperature: number,
-  humidity: number,
-  fanMode: FanMode = 'auto',
-  explicitLevel?: PurifierLevel
-): AutoPurifierStatus {
-  if (
-    explicitLevel === undefined &&
-    (fanSpeed === undefined || fanSpeed === null || fanSpeed === '')
-  ) {
-    return computeAutoPurifierState(aqi, temperature, humidity);
+export function parseIrFromRtdb(raw: unknown): IrTraySensors | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const obj = raw as Record<string, unknown>;
+  const hasAny =
+    obj.tray1_detected !== undefined ||
+    obj.tray2_detected !== undefined ||
+    obj.tray3_detected !== undefined ||
+    obj.tray4_detected !== undefined ||
+    obj.tray1 !== undefined ||
+    obj.tray2 !== undefined ||
+    obj.tray3 !== undefined ||
+    obj.tray4 !== undefined;
+
+  if (!hasAny) return undefined;
+
+  return {
+    tray1_detected: Boolean(obj.tray1_detected ?? obj.tray1 ?? false),
+    tray2_detected: Boolean(obj.tray2_detected ?? obj.tray2 ?? false),
+    tray3_detected: Boolean(obj.tray3_detected ?? obj.tray3 ?? false),
+    tray4_detected: Boolean(obj.tray4_detected ?? obj.tray4 ?? false),
+    ...(typeof obj.updatedAt === 'string' ? { updatedAt: obj.updatedAt } : {}),
+  };
+}
+
+function derivePurifierStatus(params: {
+  fanMode: FanMode;
+  requestedLevel: PurifierLevel;
+  driverReady: boolean;
+  actualLevel: PurifierLevel | null;
+  aqi: number;
+  temperature: number;
+  humidity: number;
+}): AutoPurifierStatus {
+  const driver = resolveFanDriverStatus({
+    mode: params.fanMode,
+    requestedLevel: params.requestedLevel,
+    driverReady: params.driverReady,
+    actualLevel: params.actualLevel,
+  });
+
+  if (!driver.confirmed) {
+    return {
+      on: false,
+      autoMode: params.fanMode === 'auto',
+      fanMode: params.fanMode,
+      level: 0,
+      requestedLevel: driver.requestedLevel,
+      driverReady: false,
+      actualLevel: null,
+      levelLabel:
+        driver.requestedLevel > 0
+          ? `Yêu cầu mức ${driver.requestedLabel} · Chờ driver động cơ`
+          : 'Đang chờ xác nhận driver động cơ',
+      reason: driver.statusMessage,
+      powerSavingNote:
+        'Chỉ hiển thị quạt đang chạy khi driver động cơ trên ESP32 xác nhận sẵn sàng.',
+    };
   }
 
-  let level: PurifierLevel = explicitLevel ?? 0;
-  if (explicitLevel === undefined) {
-    if (typeof fanSpeed === 'number') {
-      if (fanSpeed <= 0) level = 0;
-      else if (fanSpeed === 1 || (fanSpeed > 3 && fanSpeed <= 40)) level = 1;
-      else if (fanSpeed === 2 || (fanSpeed > 40 && fanSpeed <= 75)) level = 2;
-      else level = 3;
-    } else {
-      const clean = String(fanSpeed).toLowerCase().trim();
-      const numericMatch = clean.match(/\d+/);
-      if (
-        clean === 'off' ||
-        clean === 'nghỉ' ||
-        clean === '0' ||
-        clean === 'tắt'
-      ) {
-        level = 0;
-      } else if (clean.includes('nhẹ') || clean === 'low' || clean === 'mức 1') {
-        level = 1;
-      } else if (
-        clean.includes('vừa') ||
-        clean.includes('trung') ||
-        clean === 'medium' ||
-        clean === 'mức 2'
-      ) {
-        level = 2;
-      } else if (
-        clean.includes('mạnh') ||
-        clean.includes('tối đa') ||
-        clean === 'high' ||
-        clean === 'max' ||
-        clean === 'mức 3'
-      ) {
-        level = 3;
-      } else if (numericMatch) {
-        const n = Number(numericMatch[0]);
-        if (n <= 0) level = 0;
-        else if (n === 1 || (n > 3 && n <= 40)) level = 1;
-        else if (n === 2 || (n > 40 && n <= 75)) level = 2;
-        else level = 3;
-      }
-    }
-  }
-
-  const modeTag = fanMode === 'manual' ? 'Thủ công' : 'Tự động';
+  const activeLevel = driver.activeLevel ?? 0;
+  const modeTag = params.fanMode === 'manual' ? 'Thủ công' : 'Tự động';
   const labelByLevel: Record<PurifierLevel, string> = {
-    0: `Đang tắt · Chế độ ${fanMode === 'manual' ? 'Thủ công' : 'Tiết kiệm điện'}`,
-    1: `Mức 1 · Công suất nhẹ (${modeTag})`,
-    2: `Mức 2 · Công suất trung bình (${modeTag})`,
-    3: `Mức 3 · Công suất tối đa (${modeTag})`,
+    0: `Tắt / Nghỉ (${modeTag})`,
+    1: `Thấp · Mức 1 (${modeTag})`,
+    2: `Trung bình · Mức 2 (${modeTag})`,
+    3: `Cao · Mức 3 (${modeTag})`,
   };
 
   return {
-    on: level > 0,
-    autoMode: fanMode === 'auto',
-    fanMode,
-    level,
-    levelLabel: labelByLevel[level],
+    on: activeLevel > 0,
+    autoMode: params.fanMode === 'auto',
+    fanMode: params.fanMode,
+    level: activeLevel,
+    requestedLevel: driver.requestedLevel,
+    driverReady: true,
+    actualLevel: activeLevel,
+    levelLabel: labelByLevel[activeLevel],
     reason:
-      level > 0
-        ? `Quạt lọc nhánh /sensors đang chạy ${labelByLevel[level]} (${formatFanSpeedDisplay(
-            typeof fanSpeed === 'number' || typeof fanSpeed === 'string'
-              ? fanSpeed
-              : level
-          )}).`
-        : `Không khí ổn định (${aqi} AQI, ${temperature.toFixed(1)}°C) — quạt đang ở trạng thái nghỉ.`,
+      activeLevel > 0
+        ? `Driver đã xác nhận quạt hoạt động ở mức ${FAN_LEVEL_NAMES[activeLevel]} (${modeTag}).`
+        : `Không khí ổn định (${params.temperature.toFixed(1)}°C, ${params.humidity}%) — quạt đang ở trạng thái nghỉ.`,
     powerSavingNote:
-      level === 0
-        ? 'Quạt đang tắt để tiết kiệm điện.'
-        : `Mức quạt hiện tại: Mức ${level} (${modeTag}).`,
+      activeLevel === 0
+        ? 'Quạt đang tắt để tiết kiệm điện năng.'
+        : `Driver đang cấp điện mức ${FAN_LEVEL_NAMES[activeLevel]}.`,
   };
 }
 
@@ -195,7 +205,11 @@ function parseExtraSensors(raw: unknown): ExtraSensorReading[] {
 
 export function parseSensorsFromRtdb(
   raw: unknown,
-  receivedNowMs: number = Date.now()
+  receivedNowMs: number = Date.now(),
+  siblingBranches?: {
+    irRaw?: unknown;
+    fanRaw?: unknown;
+  }
 ): {
   environment: EnvironmentReading;
   purifier: AutoPurifierStatus;
@@ -204,6 +218,7 @@ export function parseSensorsFromRtdb(
 } {
   if (!raw || typeof raw !== 'object') {
     const emptyEnv: EnvironmentReading = {
+      device_id: DEFAULT_DEVICE_ID,
       aqi: 0,
       mq135Adc: 0,
       mq135Ppm: 0,
@@ -213,36 +228,47 @@ export function parseSensorsFromRtdb(
       humidity: 0,
       fanLevel: 0,
       fanMode: 'auto',
+      fanRequestedLevel: 0,
+      fanDriverReady: false,
+      fanActualLevel: null,
       fanSpeed: 0,
       source: 'firebase-rtdb',
       updatedAt: '--:--',
     };
     return {
       environment: emptyEnv,
-      purifier: computeAutoPurifierState(0, 26, 55),
+      purifier: derivePurifierStatus({
+        fanMode: 'auto',
+        requestedLevel: 0,
+        driverReady: false,
+        actualLevel: null,
+        aqi: 0,
+        temperature: 0,
+        humidity: 0,
+      }),
       hasLiveData: false,
-      explicitOnline: false,
+      explicitOnline: null,
     };
   }
 
   const obj = raw as Record<string, unknown>;
 
-  // Only expose PM2.5 when an explicit dust sensor is reported or dedicated dust field is present with hasDustSensor !== false
+  // Dust sensor is ONLY displayed if hardware explicitly declares a physical dust sensor
   const rawPm25 = obj.pm25 ?? obj.pm2_5 ?? obj.dust;
   const hasDustSensor =
-    obj.hasDustSensor === true ||
-    (obj.hasDustSensor !== false &&
-      rawPm25 !== undefined &&
-      rawPm25 !== null &&
-      Number.isFinite(Number(rawPm25)));
+    (obj.hasDustSensor === true ||
+      obj.dustSensorConnected === true ||
+      obj.pm25_sensor_ready === true) &&
+    rawPm25 !== undefined &&
+    rawPm25 !== null &&
+    Number.isFinite(Number(rawPm25));
   const pm25 = hasDustSensor
     ? Number(toFiniteNumber(rawPm25, 0).toFixed(1))
     : 0;
 
-  const aqi = Math.max(
-    0,
-    Math.round(toFiniteNumber(obj.aqi ?? obj.mq135Aqi ?? 0, 0))
-  );
+  const mq135RawValue =
+    obj.mq135_adc_raw ?? obj.mq135Adc ?? obj.mq135_adc ?? obj.adc ?? obj.mq135Raw;
+  const aqiRawValue = obj.aqi ?? obj.mq135Aqi;
 
   const mq135Adc = Math.max(
     0,
@@ -250,9 +276,21 @@ export function parseSensorsFromRtdb(
       4095,
       Math.round(
         toFiniteNumber(
-          obj.mq135Adc ?? obj.mq135_adc ?? obj.adc ?? obj.mq135Raw,
-          aqi > 0 ? Math.min(4095, Math.round((aqi / 220) * 3200 + 300)) : 0
+          mq135RawValue,
+          aqiRawValue !== undefined
+            ? Math.min(4095, Math.round((toFiniteNumber(aqiRawValue, 0) / 220) * 3200 + 300))
+            : 0
         )
+      )
+    )
+  );
+
+  const aqi = Math.max(
+    0,
+    Math.round(
+      toFiniteNumber(
+        aqiRawValue,
+        mq135Adc > 0 ? Math.round((mq135Adc / 4095) * 260) : 0
       )
     )
   );
@@ -263,36 +301,78 @@ export function parseSensorsFromRtdb(
       toFiniteNumber(obj.mq135Ppm ?? obj.ppm ?? (aqi > 0 ? 110 + aqi * 2.1 : 0), 0)
     )
   );
+
   const temperature = Number(
-    toFiniteNumber(obj.temperature ?? obj.temp ?? 0, 0).toFixed(1)
+    toFiniteNumber(obj.temperature_c ?? obj.temperature ?? obj.temp ?? 0, 0).toFixed(1)
   );
   const humidity = Math.max(
     0,
-    Math.min(100, Math.round(toFiniteNumber(obj.humidity ?? obj.hum ?? 0, 0)))
+    Math.min(
+      100,
+      Math.round(toFiniteNumber(obj.humidity_percent ?? obj.humidity ?? obj.hum ?? 0, 0))
+    )
   );
 
-  const rawFanLevel = obj.fanLevel ?? obj.fan_level;
-  const parsedFanLevel: PurifierLevel | undefined =
-    rawFanLevel !== undefined && [0, 1, 2, 3].includes(Number(rawFanLevel))
-      ? (Number(rawFanLevel) as PurifierLevel)
-      : undefined;
-  const fanMode: FanMode = obj.fanMode === 'manual' ? 'manual' : 'auto';
+  // Merge fan state from nested `sensors.fan` or sibling `/fan` branch or root fields
+  const fanObj = (
+    siblingBranches?.fanRaw && typeof siblingBranches.fanRaw === 'object'
+      ? siblingBranches.fanRaw
+      : obj.fan && typeof obj.fan === 'object'
+        ? obj.fan
+        : null
+  ) as Record<string, unknown> | null;
 
-  const rawFan = obj.fanSpeed ?? obj.fan_speed ?? obj.purifierSpeed;
+  const fanMode: FanMode =
+    (fanObj?.mode ?? obj.fanMode) === 'manual' ? 'manual' : 'auto';
+
   const derivedAuto = computeAutoPurifierState(aqi, temperature, humidity);
-  const fanSpeed: number | string =
-    typeof rawFan === 'number' || typeof rawFan === 'string'
-      ? rawFan
-      : (parsedFanLevel ?? derivedAuto.level) * 33;
+  const rawRequestedLevel =
+    fanObj?.requested_level ??
+    fanObj?.requestedLevel ??
+    obj.fanRequestedLevel ??
+    obj.fanLevel ??
+    obj.fan_level;
+  const requestedLevel = toPurifierLevel(
+    rawRequestedLevel,
+    derivedAuto.level
+  );
 
-  const purifier = derivePurifierFromFanSpeed(
-    rawFan,
+  const driverReady = Boolean(
+    fanObj?.driver_ready ??
+      fanObj?.driverReady ??
+      obj.fanDriverReady ??
+      obj.driver_ready ??
+      false
+  );
+
+  const rawActualLevel =
+    fanObj?.actual_level ?? fanObj?.actualLevel ?? obj.fanActualLevel;
+  const actualLevel: PurifierLevel | null = driverReady
+    ? toPurifierLevel(
+        rawActualLevel !== undefined ? rawActualLevel : requestedLevel,
+        requestedLevel
+      )
+    : null;
+
+  const purifier = derivePurifierStatus({
+    fanMode,
+    requestedLevel,
+    driverReady,
+    actualLevel,
     aqi,
     temperature,
     humidity,
-    fanMode,
-    parsedFanLevel
-  );
+  });
+
+  const rawFan = obj.fanSpeed ?? obj.fan_speed ?? obj.purifierSpeed;
+  const fanSpeed: number | string =
+    typeof rawFan === 'number' || typeof rawFan === 'string'
+      ? rawFan
+      : (driverReady && actualLevel !== null ? actualLevel : 0) * 33;
+
+  const ir =
+    parseIrFromRtdb(siblingBranches?.irRaw) ??
+    parseIrFromRtdb(obj.ir);
 
   const updatedAt =
     typeof obj.updatedAt === 'string' && obj.updatedAt.trim()
@@ -301,27 +381,26 @@ export function parseSensorsFromRtdb(
 
   const rawTimestamp = obj.timestamp ?? obj.ts ?? obj.updatedAtIso;
   const parsedEpoch = parseTimestampToEpochMs(rawTimestamp);
-  const receivedAtMs = parsedEpoch ?? undefined;
+  const receivedAtMs = parsedEpoch ?? receivedNowMs;
   const timestamp =
     typeof rawTimestamp === 'string' || typeof rawTimestamp === 'number'
       ? String(rawTimestamp)
       : typeof obj.updatedAt === 'string' && obj.updatedAt.trim()
         ? obj.updatedAt.trim()
-        : undefined;
+        : new Date(receivedAtMs).toISOString();
 
   const device_id =
     typeof (obj.device_id ?? obj.deviceId) === 'string' &&
     String(obj.device_id ?? obj.deviceId).trim()
       ? String(obj.device_id ?? obj.deviceId).trim()
-      : 'esp32-smart-health-01';
+      : DEFAULT_DEVICE_ID;
 
   const sourceRaw = String(obj.source || 'firebase-rtdb').trim();
   const source: EnvironmentReading['source'] =
     sourceRaw === 'esp32-http' ||
     sourceRaw === 'esp32-serial' ||
     sourceRaw === 'esp32-rtdb' ||
-    sourceRaw === 'firebase-rtdb' ||
-    sourceRaw === 'simulation'
+    sourceRaw === 'firebase-rtdb'
       ? sourceRaw
       : 'firebase-rtdb';
 
@@ -348,9 +427,13 @@ export function parseSensorsFromRtdb(
     pm25,
     temperature,
     humidity,
-    fanLevel: purifier.level,
+    fanLevel: driverReady && actualLevel !== null ? actualLevel : 0,
     fanMode,
+    fanRequestedLevel: requestedLevel,
+    fanDriverReady: driverReady,
+    fanActualLevel: actualLevel,
     fanSpeed,
+    ...(ir ? { ir } : {}),
     sensorError,
     extraSensors: parseExtraSensors(obj.extraSensors),
     source,
@@ -360,19 +443,32 @@ export function parseSensorsFromRtdb(
   return { environment, purifier, hasLiveData: true, explicitOnline };
 }
 
-function normalizeDispenseState(
+export function normalizeDispenseState(
   rawState: unknown,
   taken: boolean,
   alarmActive: boolean
 ): MedicationDispenseState {
-  const s = String(rawState || '').toLowerCase().trim();
-  if (taken || s === 'confirmed_taken' || s === 'da_uong') return 'confirmed_taken';
-  if (s === 'failed' || s === 'phat_that_bai') return 'failed';
-  if (s === 'dispensed' || s === 'da_phat') return 'dispensed';
-  if (s === 'dispensing' || s === 'dang_phat') return 'dispensing';
-  if (s === 'due' || s === 'den_gio') return 'due';
-  if (alarmActive) return 'dispensed';
-  return 'waiting';
+  const s = String(rawState || '').toUpperCase().trim();
+  if (taken || s === 'USER_CONFIRMED' || s === 'CONFIRMED_TAKEN' || s === 'DA_UONG') {
+    return 'USER_CONFIRMED';
+  }
+  if (s === 'DISPENSE_FAILED' || s === 'FAILED' || s === 'PHAT_THAT_BAI') {
+    return 'DISPENSE_FAILED';
+  }
+  if (s === 'MISSED' || s === 'QUA_GIO' || s === 'BO_LO') {
+    return 'MISSED';
+  }
+  if (s === 'DISPENSED' || s === 'DA_PHAT') {
+    return 'DISPENSED';
+  }
+  if (s === 'DISPENSING' || s === 'DANG_PHAT') {
+    return 'DISPENSING';
+  }
+  if (s === 'MEDICINE_DUE' || s === 'DUE' || s === 'DEN_GIO') {
+    return 'MEDICINE_DUE';
+  }
+  if (alarmActive) return 'DISPENSED';
+  return 'WAITING';
 }
 
 function normalizeDoseEntry(
@@ -545,7 +641,7 @@ export function parsePillBoxFromRtdb(
 
 export function serializePillBoxToRtdb(
   doses: MedicationDose[],
-  deviceId = 'web-portal'
+  deviceId = DEFAULT_DEVICE_ID
 ): Record<string, unknown> {
   const nowIso = new Date().toISOString();
   const payload: Record<string, unknown> = {
@@ -639,7 +735,7 @@ export function parseHardwareAlertFromRtdb(raw: unknown): HardwareAlertState {
     typeof (obj.device_id ?? obj.deviceId) === 'string' &&
     String(obj.device_id ?? obj.deviceId).trim()
       ? String(obj.device_id ?? obj.deviceId).trim()
-      : 'esp32-smart-health-01';
+      : DEFAULT_DEVICE_ID;
   const category = VALID_CATEGORIES.includes(obj.category as AlertCategory)
     ? (obj.category as AlertCategory)
     : 'manual_sos';
@@ -663,5 +759,69 @@ export function parseHardwareAlertFromRtdb(raw: unknown): HardwareAlertState {
     device_id,
     timestamp,
     source,
+  };
+}
+
+export function parseAdminHardwareConfigFromRtdb(
+  raw: unknown
+): AdminHardwareConfig {
+  const defaults = createDefaultAdminHardwareConfig();
+  if (!raw || typeof raw !== 'object') return defaults;
+  const obj = raw as Record<string, unknown>;
+
+  const rawAngles = Array.isArray(obj.servoAngles) ? obj.servoAngles : [];
+  const servoAngles: [number, number, number, number] = [
+    toFiniteNumber(rawAngles[0], defaults.servoAngles[0]),
+    toFiniteNumber(rawAngles[1], defaults.servoAngles[1]),
+    toFiniteNumber(rawAngles[2], defaults.servoAngles[2]),
+    toFiniteNumber(rawAngles[3], defaults.servoAngles[3]),
+  ];
+
+  const errorLogs: HardwareErrorLogEntry[] = Array.isArray(obj.errorLogs)
+    ? obj.errorLogs
+        .filter((e): e is Record<string, unknown> => Boolean(e && typeof e === 'object'))
+        .map((e, idx) => ({
+          id: String(e.id || `err-${idx}`),
+          timestamp: String(e.timestamp || '--:--'),
+          code: String(e.code || 'HW_WARN'),
+          message: String(e.message || ''),
+        }))
+    : [];
+
+  return {
+    deviceId:
+      typeof obj.deviceId === 'string' && obj.deviceId.trim()
+        ? obj.deviceId.trim()
+        : DEFAULT_DEVICE_ID,
+    wifiSsid: typeof obj.wifiSsid === 'string' ? obj.wifiSsid : '',
+    wifiGatewayNote:
+      typeof obj.wifiGatewayNote === 'string'
+        ? obj.wifiGatewayNote
+        : defaults.wifiGatewayNote,
+    servoAngles,
+    mq135BaselineAdc: toFiniteNumber(obj.mq135BaselineAdc, defaults.mq135BaselineAdc),
+    mq135AlertThresholdAdc: toFiniteNumber(
+      obj.mq135AlertThresholdAdc,
+      defaults.mq135AlertThresholdAdc
+    ),
+    dhtTempOffset: toFiniteNumber(obj.dhtTempOffset, 0),
+    dhtHumidityOffset: toFiniteNumber(obj.dhtHumidityOffset, 0),
+    firmwareVersion:
+      typeof obj.firmwareVersion === 'string' && obj.firmwareVersion.trim()
+        ? obj.firmwareVersion.trim()
+        : defaults.firmwareVersion,
+    lastSensorCheckAt:
+      typeof obj.lastSensorCheckAt === 'string' ? obj.lastSensorCheckAt : undefined,
+    lastSensorCheckResult:
+      typeof obj.lastSensorCheckResult === 'string'
+        ? obj.lastSensorCheckResult
+        : undefined,
+    lastMotorTestLevel:
+      obj.lastMotorTestLevel !== undefined
+        ? toPurifierLevel(obj.lastMotorTestLevel, 0)
+        : undefined,
+    lastMotorTestAt:
+      typeof obj.lastMotorTestAt === 'string' ? obj.lastMotorTestAt : undefined,
+    errorLogs,
   };
 }

@@ -1,4 +1,5 @@
 import type {
+  AdminHardwareConfig,
   AuthUser,
   AutoPurifierStatus,
   CustomMedicalDoc,
@@ -8,6 +9,7 @@ import type {
   Esp32PendingCommand,
   FamilyHealthAlert,
   FeelingMood,
+  GeneralAppSettings,
   MedicalRecordProfile,
   MedicationDose,
   SmartHealthState,
@@ -18,6 +20,8 @@ import {
   buildHealthAlertSmsBody,
   buildLocalDoctorReply,
   computeAutoPurifierState,
+  createDefaultAdminHardwareConfig,
+  createDefaultGeneralSettings,
   createEmptyMedicalRecord,
   createSeedSmartHealthState,
   formatClockTime,
@@ -510,7 +514,13 @@ export async function clearTrayIr(payload: {
     ...state,
     doses: state.doses.map((d) =>
       d.id === target.id
-        ? { ...d, alarmActive: false, taken: true, takenAt: nowTime, irClearedAt: nowTime }
+        ? {
+            ...d,
+            alarmActive: false,
+            dispenseState: 'DISPENSED',
+            dispensedAt: d.dispensedAt || nowTime,
+            irClearedAt: nowTime,
+          }
         : d
     ),
   });
@@ -538,6 +548,7 @@ export async function openTrayDose(
     ...target,
     taken: true,
     takenAt: nowTime,
+    dispenseState: 'USER_CONFIRMED',
     alarmActive: false,
   };
   const nextState = writeLocalState({
@@ -562,6 +573,9 @@ export async function resetAllTrays(): Promise<SmartHealthState> {
       ...d,
       taken: false,
       takenAt: undefined,
+      dispensedAt: undefined,
+      dispenseState: 'WAITING',
+      failureReason: undefined,
       alarmActive: false,
       irClearedAt: undefined,
     })),
@@ -741,17 +755,32 @@ export async function saveHealthSettings(payload: {
   emergencyCard?: EmergencyMedicalCard;
   doses?: MedicationDose[];
   medicalRecord?: MedicalRecordProfile;
+  generalSettings?: GeneralAppSettings;
+  adminHardwareConfig?: AdminHardwareConfig;
+  authToken?: string | null;
 }): Promise<SmartHealthState> {
-  const res = await callBackendJson<{ state?: SmartHealthState }>(
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (payload.authToken) {
+    headers.Authorization = `Bearer ${payload.authToken}`;
+  }
+  const { authToken: _ignoredToken, ...bodyPayload } = payload;
+  const res = await callBackendJson<{ state?: SmartHealthState; error?: string }>(
     '/api/settings',
     {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
+      headers,
+      body: JSON.stringify(bodyPayload),
     }
   );
-  if (res.kind === 'api' && res.data.state) {
-    return writeLocalState(res.data.state);
+  if (res.kind === 'api') {
+    if (!res.ok) {
+      throw new Error(res.data.error || 'Không thể lưu cài đặt.');
+    }
+    if (res.data.state) {
+      return writeLocalState(res.data.state);
+    }
   }
   const state = readLocalState();
   const nextDoses = Array.isArray(payload.doses)
@@ -764,7 +793,7 @@ export async function saveHealthSettings(payload: {
         dosageNote: String(d.dosageNote ?? '').trim(),
         medicineName: String(d.medicineName ?? '').trim() || 'Túm thuốc cần uống',
         time: String(d.time || '07:00').trim(),
-        dispenseState: d.taken ? 'confirmed_taken' : d.dispenseState || 'waiting',
+        dispenseState: d.taken ? 'USER_CONFIRMED' : d.dispenseState || 'WAITING',
       }))
     : state.doses;
 
@@ -773,6 +802,22 @@ export async function saveHealthSettings(payload: {
     ...(payload.sosContacts ? { sosContacts: payload.sosContacts } : {}),
     ...(payload.emergencyCard ? { emergencyCard: payload.emergencyCard } : {}),
     ...(payload.medicalRecord ? { medicalRecord: payload.medicalRecord } : {}),
+    ...(payload.generalSettings
+      ? {
+          generalSettings: {
+            ...createDefaultGeneralSettings(),
+            ...payload.generalSettings,
+          },
+        }
+      : {}),
+    ...(payload.adminHardwareConfig
+      ? {
+          adminHardwareConfig: {
+            ...createDefaultAdminHardwareConfig(),
+            ...payload.adminHardwareConfig,
+          },
+        }
+      : {}),
     doses: nextDoses,
   });
 }
@@ -882,6 +927,7 @@ export async function askDoctorAi(
   question: string,
   context?: {
     dataMode?: DataMode;
+    hasLiveData?: boolean;
     isEsp32Online?: boolean;
     environment?: EnvironmentReading;
     purifier?: AutoPurifierStatus;
@@ -892,7 +938,7 @@ export async function askDoctorAi(
     ? context.doses
         .map(
           (d) =>
-            `Khay ${d.trayNumber} (${d.time} ${d.period}): ${d.medicineName} (${d.quantity || '1 viên'}) - ${d.taken ? 'Đã xác nhận uống' : d.dispenseState || 'Chờ'}`
+            `Khay ${d.trayNumber} (${d.time} ${d.period}): ${d.medicineName} (${d.quantity || '1 viên'}) - ${d.taken ? 'Đã xác nhận uống' : d.dispenseState || 'WAITING'}`
         )
         .join('; ')
     : undefined;
@@ -904,8 +950,9 @@ export async function askDoctorAi(
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         question,
-        dataMode: context?.dataMode || 'REAL',
-        isEsp32Online: context?.isEsp32Online ?? true,
+        dataMode: 'REAL',
+        hasLiveData: context?.hasLiveData ?? false,
+        isEsp32Online: context?.isEsp32Online ?? false,
         sensorContext: context?.environment
           ? {
               temperature: context.environment.temperature,
@@ -929,7 +976,8 @@ export async function askDoctorAi(
     context?.environment || state.environment,
     context?.purifier || state.purifier,
     {
-      dataMode: context?.dataMode,
+      dataMode: 'REAL',
+      hasLiveData: context?.hasLiveData,
       isEsp32Online: context?.isEsp32Online,
     }
   );

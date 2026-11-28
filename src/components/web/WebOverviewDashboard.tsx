@@ -2,6 +2,7 @@ import {
   Activity,
   AlertTriangle,
   ArrowRight,
+  CheckCircle2,
   Clock,
   Droplets,
   Fan,
@@ -12,52 +13,68 @@ import {
   Wind,
 } from 'lucide-react';
 import type {
+  AdminHardwareConfig,
   AlertCenterItem,
   AppView,
   AutoPurifierStatus,
-  DataMode,
   DayPeriod,
+  DeviceConnectionStatus,
   EnvironmentReading,
   MedicationDose,
 } from '../../types/health';
-import { DAY_PERIODS, getNextPriorityDose, getTrayNumberForPeriod } from '../../utils/healthLogic';
 import {
+  DAY_PERIODS,
+  getNextPriorityDose,
+  getTrayNumberForPeriod,
+} from '../../utils/healthLogic';
+import {
+  DEFAULT_DEVICE_ID,
   evaluateMq135AirQuality,
+  FAN_LEVEL_NAMES,
   getDispenseStateMeta,
+  resolveFanDriverStatus,
 } from '../../utils/telemetryModeLogic';
 
 interface WebOverviewDashboardProps {
   darkMode: boolean;
-  dataMode: DataMode;
-  isEsp32Online: boolean;
-  esp32StatusLabel: 'ONLINE' | 'OFFLINE';
+  deviceStatus: DeviceConnectionStatus;
   esp32LastUpdatedDisplay: string;
   esp32Reason: string;
   environment: EnvironmentReading;
   purifier: AutoPurifierStatus;
   doses: MedicationDose[];
   alerts: AlertCenterItem[];
+  adminHardwareConfig?: AdminHardwareConfig;
   onSelectView: (view: AppView) => void;
 }
 
 export function WebOverviewDashboard({
   darkMode,
-  dataMode,
-  isEsp32Online,
-  esp32StatusLabel,
+  deviceStatus,
   esp32LastUpdatedDisplay,
   esp32Reason,
   environment,
   purifier,
   doses,
   alerts,
+  adminHardwareConfig,
   onSelectView,
 }: WebOverviewDashboardProps) {
-  const showLiveNumbers = dataMode === 'SIMULATION' || isEsp32Online;
+  const showLiveNumbers = deviceStatus === 'ONLINE';
   const mq135Adc = environment.mq135Adc ?? 0;
-  const airEval = evaluateMq135AirQuality(mq135Adc, environment.aqi);
+  const airEval = evaluateMq135AirQuality(mq135Adc, environment.aqi, {
+    baselineAdc: adminHardwareConfig?.mq135BaselineAdc,
+    alertThresholdAdc: adminHardwareConfig?.mq135AlertThresholdAdc,
+  });
   const nextDose = getNextPriorityDose(doses);
   const latestAlert = alerts[0] ?? null;
+
+  const fanStatus = resolveFanDriverStatus({
+    mode: purifier.fanMode ?? environment.fanMode ?? 'auto',
+    requestedLevel: purifier.requestedLevel ?? environment.fanRequestedLevel ?? purifier.level,
+    driverReady: purifier.driverReady ?? environment.fanDriverReady,
+    actualLevel: purifier.actualLevel ?? environment.fanActualLevel,
+  });
 
   const surfaceClass = darkMode
     ? 'bg-slate-900 border-slate-700 text-white'
@@ -69,101 +86,128 @@ export function WebOverviewDashboard({
   const getRepresentativeDoseForPeriod = (period: DayPeriod): MedicationDose | null => {
     const items = doses.filter((d) => d.period === period);
     if (items.length === 0) return null;
-    const activeOrFailed = items.find(
+    const priority = items.find(
       (d) =>
-        d.dispenseState === 'failed' ||
-        d.dispenseState === 'dispensed' ||
-        d.dispenseState === 'dispensing' ||
-        d.dispenseState === 'due' ||
+        d.dispenseState === 'DISPENSE_FAILED' ||
+        d.dispenseState === 'MISSED' ||
+        d.dispenseState === 'DISPENSED' ||
+        d.dispenseState === 'DISPENSING' ||
+        d.dispenseState === 'MEDICINE_DUE' ||
         d.alarmActive
     );
-    if (activeOrFailed) return activeOrFailed;
+    if (priority) return priority;
     const pending = items.find((d) => !d.taken);
     return pending || items[0];
   };
 
   return (
     <section
-      aria-label="Dashboard tổng quan theo thời gian thực"
-      className="max-w-7xl w-full mx-auto px-4 sm:px-6 pt-8 pb-2"
+      aria-label="Tổng quan thiết bị theo thời gian thực"
+      className="max-w-7xl w-full mx-auto px-4 sm:px-6 py-8"
     >
       <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
         <div>
           <p className="text-[0.86rem] font-bold text-[#0D9488] uppercase tracking-wider">
-            Bảng điều khiển tổng quan · {dataMode === 'REAL' ? 'Dữ liệu ESP32 Thực tế (REAL)' : 'Dữ liệu Mô phỏng (SIMULATION)'}
+            Thiết bị {DEFAULT_DEVICE_ID} · Giám sát thời gian thực
           </p>
           <h2 className="text-[1.45rem] sm:text-[1.65rem] font-extrabold tracking-tight">
-            Tổng quan môi trường, 4 khay thuốc &amp; cảnh báo
+            Tổng quan sức khỏe &amp; môi trường phòng
           </h2>
         </div>
 
         <button
           type="button"
-          onClick={() => onSelectView('sensors')}
-          className="min-h-[44px] px-4 py-2 rounded-xl bg-[#0D9488] hover:bg-[#0F766E] text-white font-bold text-[0.9rem] flex items-center gap-2 whitespace-nowrap shrink-0"
+          onClick={() => onSelectView('air')}
+          className="min-h-[44px] px-4 py-2 rounded-xl bg-[#0D9488] hover:bg-[#0F766E] text-white font-bold text-[0.92rem] flex items-center gap-2 whitespace-nowrap shrink-0"
         >
-          <span>Xem biểu đồ &amp; điều khiển quạt</span>
+          <span>Chi tiết không khí &amp; Quạt lọc</span>
           <ArrowRight className="w-4 h-4 shrink-0" aria-hidden="true" />
         </button>
       </div>
 
-      {/* Offline warning bar when REAL mode and ESP32 disconnected */}
-      {dataMode === 'REAL' && !isEsp32Online && (
+      {/* Waiting or Offline status banner */}
+      {deviceStatus === 'WAITING' && (
         <div
           role="status"
-          className="mb-4 rounded-2xl border-2 border-[#DC2626] bg-[#FEF2F2] dark:bg-red-950/50 px-5 py-3.5 text-[#991B1B] dark:text-red-200 flex flex-wrap items-center justify-between gap-3"
+          className={`mb-4 rounded-2xl border-2 px-5 py-4 flex flex-wrap items-center justify-between gap-3 ${
+            darkMode
+              ? 'border-sky-700 bg-sky-950/40 text-sky-200'
+              : 'border-sky-300 bg-[#EFF6FF] text-[#1E3A8A]'
+          }`}
+        >
+          <div className="flex items-center gap-3">
+            <Clock className="w-5 h-5 shrink-0 text-[#0284C7]" aria-hidden="true" />
+            <div>
+              <p className="font-extrabold text-[1rem]">
+                Đang chờ dữ liệu từ thiết bị {DEFAULT_DEVICE_ID}
+              </p>
+              <p className="text-[0.88rem] font-medium opacity-90">
+                Hệ thống tự động nhận dữ liệu ngay khi mạch ESP32 gửi gói đo lên Firebase Realtime Database.
+              </p>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {deviceStatus === 'OFFLINE' && (
+        <div
+          role="status"
+          className="mb-4 rounded-2xl border-2 border-[#DC2626] bg-[#FEF2F2] dark:bg-red-950/50 px-5 py-4 text-[#991B1B] dark:text-red-200 flex flex-wrap items-center justify-between gap-3"
         >
           <div className="flex items-center gap-3">
             <WifiOff className="w-5 h-5 shrink-0 text-[#DC2626]" aria-hidden="true" />
             <div>
-              <p className="font-extrabold text-[0.98rem]">
-                ESP32 OFFLINE — Ngừng hiển thị chỉ số cũ như dữ liệu trực tiếp
+              <p className="font-extrabold text-[1rem]">
+                {DEFAULT_DEVICE_ID} OFFLINE — Ngừng hiển thị dữ liệu cũ như số đo trực tiếp
               </p>
-              <p className="text-[0.86rem] font-medium opacity-90">
-                Cập nhật cuối: <strong className="tabular-nums">{esp32LastUpdatedDisplay}</strong> · {esp32Reason}
+              <p className="text-[0.88rem] font-medium opacity-90">
+                Thời gian cập nhật cuối: <strong className="tabular-nums">{esp32LastUpdatedDisplay}</strong> · {esp32Reason}
               </p>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={() => onSelectView('settings')}
-            className="min-h-[40px] px-3.5 py-1.5 rounded-xl bg-white dark:bg-slate-900 border border-red-300 text-[#991B1B] dark:text-red-200 font-bold text-[0.86rem] whitespace-nowrap"
-          >
-            Kiểm tra kết nối ESP32
-          </button>
         </div>
       )}
 
-      {/* Primary KPI Strip */}
+      {/* Primary KPI Grid */}
       <div className={`rounded-[24px] border p-5 shadow-sm ${surfaceClass}`}>
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3.5">
-          {/* 1. ESP32 Status */}
+          {/* 1. Device Status */}
           <div className={`rounded-2xl border p-4 flex flex-col justify-between gap-2 ${mutedTileClass}`}>
-            <div className="flex items-center justify-between gap-2 text-[0.82rem] font-bold opacity-80">
-              <span>Trạng thái ESP32</span>
-              {esp32StatusLabel === 'ONLINE' ? (
+            <div className="flex items-center justify-between gap-2 text-[0.84rem] font-bold opacity-85">
+              <span>Kết nối thiết bị</span>
+              {deviceStatus === 'ONLINE' ? (
                 <Wifi className="w-4 h-4 text-[#16A34A] shrink-0" aria-hidden="true" />
+              ) : deviceStatus === 'WAITING' ? (
+                <Clock className="w-4 h-4 text-[#0284C7] shrink-0" aria-hidden="true" />
               ) : (
                 <WifiOff className="w-4 h-4 text-[#DC2626] shrink-0" aria-hidden="true" />
               )}
             </div>
             <div>
               <p
-                className={`text-[1.25rem] font-extrabold leading-tight ${
-                  esp32StatusLabel === 'ONLINE' ? 'text-[#16A34A]' : 'text-[#DC2626]'
+                className={`text-[1.2rem] font-extrabold leading-tight ${
+                  deviceStatus === 'ONLINE'
+                    ? 'text-[#16A34A]'
+                    : deviceStatus === 'WAITING'
+                      ? 'text-[#0284C7]'
+                      : 'text-[#DC2626]'
                 }`}
               >
-                {dataMode === 'SIMULATION' ? 'MÔ PHỎNG' : `ESP32 ${esp32StatusLabel}`}
+                {deviceStatus === 'ONLINE'
+                  ? 'ONLINE'
+                  : deviceStatus === 'WAITING'
+                    ? 'Chờ dữ liệu'
+                    : 'OFFLINE'}
               </p>
               <p className="text-[0.78rem] opacity-80 mt-1 tabular-nums truncate">
-                Cuối: {esp32LastUpdatedDisplay}
+                {esp32LastUpdatedDisplay}
               </p>
             </div>
           </div>
 
           {/* 2. Temperature DHT22 */}
           <div className={`rounded-2xl border p-4 flex flex-col justify-between gap-2 ${mutedTileClass}`}>
-            <div className="flex items-center justify-between gap-2 text-[0.82rem] font-bold opacity-80">
+            <div className="flex items-center justify-between gap-2 text-[0.84rem] font-bold opacity-85">
               <span>Nhiệt độ DHT22</span>
               <Thermometer className="w-4 h-4 text-[#EA580C] shrink-0" aria-hidden="true" />
             </div>
@@ -172,14 +216,18 @@ export function WebOverviewDashboard({
                 {showLiveNumbers ? `${environment.temperature.toFixed(1)}°C` : '--'}
               </p>
               <p className="text-[0.78rem] opacity-75 mt-0.5">
-                {showLiveNumbers ? 'Ngưỡng tốt: 24–28°C' : 'Đang OFFLINE'}
+                {showLiveNumbers
+                  ? 'Mức dễ chịu: 24–28°C'
+                  : deviceStatus === 'WAITING'
+                    ? 'Chờ tín hiệu DHT22'
+                    : 'Đang OFFLINE'}
               </p>
             </div>
           </div>
 
           {/* 3. Humidity DHT22 */}
           <div className={`rounded-2xl border p-4 flex flex-col justify-between gap-2 ${mutedTileClass}`}>
-            <div className="flex items-center justify-between gap-2 text-[0.82rem] font-bold opacity-80">
+            <div className="flex items-center justify-between gap-2 text-[0.84rem] font-bold opacity-85">
               <span>Độ ẩm DHT22</span>
               <Droplets className="w-4 h-4 text-[#0284C7] shrink-0" aria-hidden="true" />
             </div>
@@ -188,14 +236,18 @@ export function WebOverviewDashboard({
                 {showLiveNumbers ? `${environment.humidity}%` : '--'}
               </p>
               <p className="text-[0.78rem] opacity-75 mt-0.5">
-                {showLiveNumbers ? 'Ngưỡng tốt: 45–65%' : 'Đang OFFLINE'}
+                {showLiveNumbers
+                  ? 'Mức dễ chịu: 45–65%'
+                  : deviceStatus === 'WAITING'
+                    ? 'Chờ tín hiệu DHT22'
+                    : 'Đang OFFLINE'}
               </p>
             </div>
           </div>
 
           {/* 4. MQ-135 Signal (ADC) */}
           <div className={`rounded-2xl border p-4 flex flex-col justify-between gap-2 ${mutedTileClass}`}>
-            <div className="flex items-center justify-between gap-2 text-[0.82rem] font-bold opacity-80">
+            <div className="flex items-center justify-between gap-2 text-[0.84rem] font-bold opacity-85">
               <span>Tín hiệu MQ-135</span>
               <Activity className="w-4 h-4 text-[#0D9488] shrink-0" aria-hidden="true" />
             </div>
@@ -205,15 +257,15 @@ export function WebOverviewDashboard({
                 <span className="text-[0.82rem] font-bold opacity-75">ADC</span>
               </p>
               <p className="text-[0.76rem] opacity-75 mt-0.5">
-                {showLiveNumbers ? `~${environment.mq135Ppm} ppm (Khí/mùi)` : 'Chưa có tín hiệu'}
+                {showLiveNumbers ? 'Đo khí & mùi trong phòng' : 'Chưa có tín hiệu'}
               </p>
             </div>
           </div>
 
           {/* 5. Air Quality Rating */}
           <div className={`rounded-2xl border p-4 flex flex-col justify-between gap-2 ${mutedTileClass}`}>
-            <div className="flex items-center justify-between gap-2 text-[0.82rem] font-bold opacity-80">
-              <span>Đánh giá khí</span>
+            <div className="flex items-center justify-between gap-2 text-[0.84rem] font-bold opacity-85">
+              <span>Chất lượng khí</span>
               <Wind className="w-4 h-4 text-[#0D9488] shrink-0" aria-hidden="true" />
             </div>
             <div>
@@ -228,66 +280,72 @@ export function WebOverviewDashboard({
                         : 'text-[#DC2626]'
                 }`}
               >
-                {showLiveNumbers ? airEval.label : 'Không xác định'}
+                {showLiveNumbers ? airEval.label : 'Chờ dữ liệu'}
               </p>
               <p className="text-[0.76rem] opacity-75 mt-1">
                 {showLiveNumbers
                   ? environment.hasDustSensor
                     ? `PM2.5: ${(environment.pm25 ?? 0).toFixed(1)} µg/m³`
-                    : 'Không gắn cảm biến bụi PM2.5'
-                  : 'Cần ESP32 Online'}
+                    : 'MQ-135 (Không gắn cảm biến PM2.5)'
+                  : 'Cần thiết bị Online'}
               </p>
             </div>
           </div>
 
-          {/* 6. Fan Status & Level 1/2/3 */}
+          {/* 6. Fan Status & Driver Ready Gate */}
           <div className={`rounded-2xl border p-4 flex flex-col justify-between gap-2 ${mutedTileClass}`}>
-            <div className="flex items-center justify-between gap-2 text-[0.82rem] font-bold opacity-80">
+            <div className="flex items-center justify-between gap-2 text-[0.84rem] font-bold opacity-85">
               <span>Quạt lọc khí</span>
               <Fan
                 className={`w-4 h-4 shrink-0 ${
-                  showLiveNumbers && purifier.on ? 'text-[#0D9488] animate-spin' : 'text-slate-400'
+                  showLiveNumbers && fanStatus.confirmed && (fanStatus.activeLevel ?? 0) > 0
+                    ? 'text-[#0D9488]'
+                    : 'text-slate-400'
                 }`}
                 aria-hidden="true"
               />
             </div>
             <div>
-              <p className="text-[1.12rem] font-extrabold leading-tight">
+              <p className="text-[1.06rem] font-extrabold leading-tight">
                 {!showLiveNumbers
                   ? '--'
-                  : purifier.level === 0
-                    ? 'Nghỉ / Tắt'
-                    : `Bật · Mức ${purifier.level}/3`}
+                  : !fanStatus.confirmed
+                    ? 'Chờ driver'
+                    : fanStatus.activeLevel === 0
+                      ? 'Tắt / Nghỉ'
+                      : `${FAN_LEVEL_NAMES[fanStatus.activeLevel ?? 0]} (Mức ${fanStatus.activeLevel})`}
               </p>
               <p className="text-[0.76rem] opacity-75 mt-1">
-                {showLiveNumbers
-                  ? purifier.fanMode === 'manual'
-                    ? 'Điều khiển Thủ công'
-                    : 'Tự động theo MQ-135'
-                  : 'Đang chờ tín hiệu'}
+                {!showLiveNumbers
+                  ? 'Chờ tín hiệu'
+                  : !fanStatus.confirmed
+                    ? fanStatus.requestedLevel > 0
+                      ? `Yêu cầu: ${fanStatus.requestedLabel}`
+                      : 'Chưa xác nhận mạch quạt'
+                    : `Chế độ ${fanStatus.modeLabel}`}
               </p>
             </div>
           </div>
         </div>
 
-        {/* Lower Row: 4 Medication Trays Status + Next Schedule + Latest Alert */}
-        <div className="mt-4 pt-4 border-t border-slate-200/80 dark:border-slate-700 grid grid-cols-1 lg:grid-cols-12 gap-4">
-          {/* 7. Status of 4 medication trays */}
-          <div className="lg:col-span-6 flex flex-col gap-2">
+        {/* Lower Row: 4 Medication Trays + Next Schedule + Latest Alert */}
+        <div className="mt-5 pt-5 border-t border-slate-200/80 dark:border-slate-700 grid grid-cols-1 lg:grid-cols-12 gap-4">
+          {/* 4 Trays */}
+          <div className="lg:col-span-6 flex flex-col gap-2.5">
             <div className="flex items-center justify-between gap-2">
-              <span className="text-[0.88rem] font-extrabold flex items-center gap-1.5">
+              <span className="text-[0.94rem] font-extrabold flex items-center gap-1.5">
                 <Pill className="w-4 h-4 text-[#0D9488] shrink-0" aria-hidden="true" />
-                <span>Trạng thái 4 khay thuốc</span>
+                <span>Trạng thái 4 khay thuốc hôm nay</span>
               </span>
               <button
                 type="button"
-                onClick={() => onSelectView('trays')}
-                className="text-[0.82rem] font-bold text-[#0056B3] dark:text-sky-300 hover:underline"
+                onClick={() => onSelectView('medications')}
+                className="text-[0.86rem] font-bold text-[#0056B3] dark:text-sky-300 hover:underline"
               >
-                Mở chi tiết →
+                Mở Quản lý thuốc →
               </button>
             </div>
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
               {DAY_PERIODS.map((period) => {
                 const trayNum = getTrayNumberForPeriod(period);
                 const rep = getRepresentativeDoseForPeriod(period);
@@ -297,26 +355,28 @@ export function WebOverviewDashboard({
                     ? 'text-[#15803D] bg-[#F0FDF4] border-green-200 dark:bg-green-950/40 dark:border-green-800 dark:text-green-300'
                     : meta?.tone === 'red'
                       ? 'text-[#DC2626] bg-[#FEF2F2] border-red-200 dark:bg-red-950/40 dark:border-red-800 dark:text-red-300'
-                      : meta?.tone === 'teal' || meta?.tone === 'amber'
-                        ? 'text-[#B45309] bg-[#FFFBEB] border-amber-200 dark:bg-amber-950/40 dark:border-amber-800 dark:text-amber-300'
-                        : darkMode
-                          ? 'bg-slate-800 border-slate-700 text-slate-200'
-                          : 'bg-[#F8FAFC] border-slate-200 text-[#334155]';
+                      : meta?.tone === 'orange'
+                        ? 'text-[#C2410C] bg-[#FFF7ED] border-orange-200 dark:bg-orange-950/40 dark:border-orange-800 dark:text-orange-300'
+                        : meta?.tone === 'teal' || meta?.tone === 'amber'
+                          ? 'text-[#B45309] bg-[#FFFBEB] border-amber-200 dark:bg-amber-950/40 dark:border-amber-800 dark:text-amber-300'
+                          : darkMode
+                            ? 'bg-slate-800 border-slate-700 text-slate-200'
+                            : 'bg-[#F8FAFC] border-slate-200 text-[#334155]';
 
                 return (
                   <button
                     key={period}
                     type="button"
-                    onClick={() => onSelectView('trays')}
-                    className={`rounded-xl border p-2.5 text-left transition-colors hover:border-[#0D9488] ${badgeColor}`}
+                    onClick={() => onSelectView('medications')}
+                    className={`min-h-[82px] rounded-xl border p-3 text-left transition-colors hover:border-[#0D9488] ${badgeColor}`}
                   >
-                    <p className="text-[0.78rem] font-extrabold">
+                    <p className="text-[0.82rem] font-extrabold">
                       Khay {trayNum} · {period}
                     </p>
-                    <p className="text-[0.8rem] font-bold mt-0.5 truncate">
+                    <p className="text-[0.82rem] font-bold mt-1 leading-tight">
                       {meta?.label || 'Chưa cài'}
                     </p>
-                    <p className="text-[0.74rem] opacity-80 tabular-nums mt-0.5">
+                    <p className="text-[0.76rem] opacity-80 tabular-nums mt-1">
                       {rep ? rep.time : '--:--'}
                     </p>
                   </button>
@@ -325,10 +385,10 @@ export function WebOverviewDashboard({
             </div>
           </div>
 
-          {/* 8. Next Medication Schedule */}
-          <div className={`lg:col-span-3 rounded-2xl border p-3.5 flex flex-col justify-between gap-1.5 ${mutedTileClass}`}>
-            <div className="flex items-center justify-between gap-2 text-[0.82rem] font-bold opacity-80">
-              <span>Lịch uống thuốc tiếp theo</span>
+          {/* Next Medication */}
+          <div className={`lg:col-span-3 rounded-2xl border p-4 flex flex-col justify-between gap-2 ${mutedTileClass}`}>
+            <div className="flex items-center justify-between gap-2 text-[0.84rem] font-bold opacity-85">
+              <span>Cữ thuốc tiếp theo</span>
               <Clock className="w-4 h-4 text-[#0056B3] shrink-0" aria-hidden="true" />
             </div>
             {nextDose ? (
@@ -336,27 +396,28 @@ export function WebOverviewDashboard({
                 <p className="text-[1.15rem] font-extrabold tabular-nums text-[#0056B3] dark:text-sky-300">
                   {nextDose.time} · Khay {nextDose.trayNumber} ({nextDose.period})
                 </p>
-                <p className="text-[0.86rem] font-bold truncate mt-0.5">
+                <p className="text-[0.88rem] font-bold truncate mt-0.5">
                   {nextDose.medicineName} ({nextDose.quantity || '1 viên'})
                 </p>
                 {nextDose.preMealNote && (
-                  <p className="text-[0.76rem] text-[#B45309] dark:text-amber-300 truncate mt-0.5">
+                  <p className="text-[0.78rem] text-[#B45309] dark:text-amber-300 truncate mt-0.5">
                     {nextDose.preMealNote}
                   </p>
                 )}
               </div>
             ) : (
-              <p className="text-[0.94rem] font-bold text-[#16A34A]">
-                Đã xác nhận uống đủ các cữ hôm nay
+              <p className="text-[0.94rem] font-bold text-[#16A34A] flex items-center gap-1.5">
+                <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+                <span>Đã xác nhận đủ các cữ hôm nay</span>
               </p>
             )}
           </div>
 
-          {/* 9. Latest Alert */}
+          {/* Latest Alert */}
           <button
             type="button"
             onClick={() => onSelectView('alerts')}
-            className={`lg:col-span-3 rounded-2xl border p-3.5 text-left flex flex-col justify-between gap-1.5 hover:border-[#0D9488] transition-colors ${
+            className={`lg:col-span-3 rounded-2xl border p-4 text-left flex flex-col justify-between gap-2 hover:border-[#0D9488] transition-colors ${
               latestAlert && latestAlert.status !== 'resolved'
                 ? latestAlert.severity === 'critical'
                   ? 'bg-[#FEF2F2] border-red-300 text-[#991B1B] dark:bg-red-950/40 dark:border-red-800 dark:text-red-200'
@@ -364,7 +425,7 @@ export function WebOverviewDashboard({
                 : mutedTileClass
             }`}
           >
-            <div className="flex items-center justify-between gap-2 text-[0.82rem] font-bold opacity-85">
+            <div className="flex items-center justify-between gap-2 text-[0.84rem] font-bold opacity-85">
               <span>Cảnh báo mới nhất</span>
               <AlertTriangle className="w-4 h-4 shrink-0" aria-hidden="true" />
             </div>
@@ -373,13 +434,13 @@ export function WebOverviewDashboard({
                 <p className="text-[0.92rem] font-extrabold leading-snug truncate">
                   {latestAlert.categoryLabel}: {latestAlert.title}
                 </p>
-                <p className="text-[0.76rem] opacity-85 mt-0.5 truncate">
-                  {latestAlert.timestamp} · {latestAlert.status === 'resolved' ? 'Đã xử lý' : latestAlert.status === 'acknowledged' ? 'Đã xem' : 'Mới'}
+                <p className="text-[0.78rem] opacity-85 mt-1 truncate">
+                  {latestAlert.timestamp} · {latestAlert.status === 'resolved' ? 'Đã xử lý' : latestAlert.status === 'acknowledged' ? 'Đã xem' : 'Chưa xử lý'}
                 </p>
               </div>
             ) : (
               <p className="text-[0.88rem] font-semibold opacity-80">
-                Chưa có cảnh báo nào ở chế độ {dataMode}.
+                Hiện chưa có cảnh báo mới.
               </p>
             )}
           </button>

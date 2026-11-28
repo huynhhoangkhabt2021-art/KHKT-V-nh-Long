@@ -12,15 +12,14 @@ import {
   Radio,
   RotateCcw,
   Save,
-  Settings,
   Trash2,
   Volume2,
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import type {
-  DataMode,
   DayPeriod,
   DispenseHistoryEntry,
+  IrTraySensors,
   MedicationDose,
   SmartHealthState,
   UserRole,
@@ -32,14 +31,17 @@ import {
 } from '../../utils/healthLogic';
 import {
   canPerformAdminAction,
+  canPerformCaregiverAction,
+  DEFAULT_DEVICE_ID,
   getDispenseStateMeta,
+  resolveEffectiveDispenseState,
 } from '../../utils/telemetryModeLogic';
 
 interface WebMedicationFourTraysSectionProps {
   state: SmartHealthState;
   darkMode: boolean;
-  dataMode: DataMode;
   userRole?: UserRole | null;
+  irSensors?: IrTraySensors;
   dispenseHistory: DispenseHistoryEntry[];
   onTakeDose: (doseId: string) => Promise<void>;
   onTriggerAlarm: (doseId: string) => Promise<void>;
@@ -47,7 +49,6 @@ interface WebMedicationFourTraysSectionProps {
   onIrCleared: (doseId: string) => Promise<void>;
   onSaveDoses: (doses: MedicationDose[]) => Promise<void>;
   onResetDoses: () => Promise<void>;
-  onOpenSettings: () => void;
   onOpenAuth?: () => void;
 }
 
@@ -61,8 +62,8 @@ const PRE_MEAL_QUICK_NOTES = [
 export function WebMedicationFourTraysSection({
   state,
   darkMode,
-  dataMode,
   userRole,
+  irSensors,
   dispenseHistory,
   onTakeDose,
   onTriggerAlarm,
@@ -70,7 +71,6 @@ export function WebMedicationFourTraysSection({
   onIrCleared,
   onSaveDoses,
   onResetDoses,
-  onOpenSettings,
   onOpenAuth,
 }: WebMedicationFourTraysSectionProps) {
   const [editableDoses, setEditableDoses] = useState<MedicationDose[]>(state.doses);
@@ -80,6 +80,7 @@ export function WebMedicationFourTraysSection({
   const [resetting, setResetting] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
 
+  const canEditSchedule = canPerformCaregiverAction(userRole);
   const isAdmin = canPerformAdminAction(userRole);
 
   useEffect(() => {
@@ -108,9 +109,11 @@ export function WebMedicationFourTraysSection({
 
   const grouped = groupDosesByPeriod(editableDoses);
   const totalCount = editableDoses.length;
-  const confirmedCount = editableDoses.filter((d) => d.taken).length;
+  const confirmedCount = editableDoses.filter(
+    (d) => resolveEffectiveDispenseState(d) === 'USER_CONFIRMED'
+  ).length;
   const dispensedWaitingCount = editableDoses.filter(
-    (d) => !d.taken && (d.dispenseState === 'dispensed' || d.alarmActive)
+    (d) => resolveEffectiveDispenseState(d) === 'DISPENSED'
   ).length;
   const activeAlarmCount = editableDoses.filter((d) => d.alarmActive).length;
 
@@ -119,7 +122,7 @@ export function WebMedicationFourTraysSection({
     field: keyof MedicationDose,
     value: string | number
   ) => {
-    if (!isAdmin) return;
+    if (!canEditSchedule) return;
     setHasUnsavedEdits(true);
     setEditableDoses((prev) =>
       prev.map((d) => (d.id === id ? { ...d, [field]: value } : d))
@@ -127,7 +130,7 @@ export function WebMedicationFourTraysSection({
   };
 
   const handleAddPackInPeriod = (period: DayPeriod) => {
-    if (!isAdmin) return;
+    if (!canEditSchedule) return;
     const trayNumber = getTrayNumberForPeriod(period);
     const defaultTimes: Record<DayPeriod, string> = {
       Sáng: '08:30',
@@ -140,41 +143,40 @@ export function WebMedicationFourTraysSection({
       trayNumber,
       period,
       time: defaultTimes[period],
-      medicineName: `Túm thuốc bổ sung (${period})`,
+      medicineName: `Thuốc bổ sung (${period})`,
       quantity: '1 viên',
       dosageNote: '1 viên theo đơn',
       preMealNote: 'Ăn no trước khi uống thuốc',
       servoAngle: (trayNumber - 1) * 45,
-      dispenseState: 'waiting',
+      dispenseState: 'WAITING',
       taken: false,
       alarmActive: false,
+      device_id: DEFAULT_DEVICE_ID,
     };
     setHasUnsavedEdits(true);
     setEditableDoses((prev) => [...prev, newPack]);
     setNotice(
-      `Đã thêm một lịch mới vào Khay ${trayNumber} · Buổi ${period}. Bấm "Lưu lịch 4 khay" để đồng bộ.`
+      `Đã thêm lịch mới vào Khay ${trayNumber} (${period}). Bấm "Lưu & Đồng bộ lịch thuốc" để cập nhật thiết bị.`
     );
   };
 
   const handleRemovePack = (doseId: string, period: DayPeriod) => {
-    if (!isAdmin) return;
+    if (!canEditSchedule) return;
     const countInPeriod = editableDoses.filter((d) => d.period === period).length;
     if (countInPeriod <= 1) return;
     setHasUnsavedEdits(true);
     setEditableDoses((prev) => prev.filter((d) => d.id !== doseId));
-    setNotice('Đã xóa lịch thuốc khỏi danh sách chỉnh sửa. Hãy bấm Lưu để đồng bộ.');
+    setNotice('Đã xóa lịch khỏi danh sách chỉnh sửa. Hãy bấm Lưu để đồng bộ.');
   };
 
   const handleSaveAll = async () => {
-    if (!isAdmin) return;
+    if (!canEditSchedule) return;
     setSaving(true);
     try {
       await onSaveDoses(editableDoses);
       setHasUnsavedEdits(false);
       setNotice(
-        dataMode === 'REAL'
-          ? 'Đã đồng bộ lịch 4 khay thuốc xuống ESP32 qua Firebase Realtime Database (/pillBox).'
-          : 'Đã lưu lịch 4 khay thuốc trong chế độ MÔ PHỎNG (SIMULATION).'
+        `Đã lưu và đồng bộ lịch 4 khay thuốc xuống thiết bị ${DEFAULT_DEVICE_ID} qua Firebase.`
       );
     } finally {
       setSaving(false);
@@ -195,12 +197,12 @@ export function WebMedicationFourTraysSection({
   };
 
   const handleReset = async () => {
-    if (!isAdmin) return;
+    if (!canEditSchedule) return;
     setResetting(true);
     try {
       setHasUnsavedEdits(false);
       await onResetDoses();
-      setNotice('Đã đặt lại tất cả 4 khay thuốc về trạng thái "Chờ" cho ngày mới.');
+      setNotice('Đã đặt lại cả 4 khay thuốc về trạng thái "Chờ đến giờ" cho ngày mới.');
     } finally {
       setResetting(false);
     }
@@ -216,9 +218,17 @@ export function WebMedicationFourTraysSection({
     ? 'bg-slate-900 border-slate-600 text-white disabled:opacity-70'
     : 'bg-white border-slate-300 text-[#0F172A] disabled:bg-slate-100 disabled:text-slate-600';
 
+  const getIrDetectedForTray = (trayNumber: 1 | 2 | 3 | 4): boolean => {
+    if (!irSensors) return false;
+    if (trayNumber === 1) return irSensors.tray1_detected;
+    if (trayNumber === 2) return irSensors.tray2_detected;
+    if (trayNumber === 3) return irSensors.tray3_detected;
+    return irSensors.tray4_detected;
+  };
+
   return (
     <section
-      id="khay-thuoc"
+      id="quan-ly-thuoc"
       aria-label="Quản lý 4 khay thuốc thông minh"
       className="max-w-7xl mx-auto px-4 sm:px-6 py-10 flex flex-col gap-6"
     >
@@ -228,11 +238,11 @@ export function WebMedicationFourTraysSection({
           <p className="text-[0.9rem] font-bold text-[#0D9488] flex items-center gap-1.5">
             <Pill className="w-4 h-4 shrink-0" aria-hidden="true" />
             <span>
-              Chế độ {dataMode} · Phân biệt rõ Đã phát (đẩy khay) &amp; Đã xác nhận uống
+              4 Khay thuốc ({DEFAULT_DEVICE_ID}) · Tách biệt Đã phát (IR) và Đã xác nhận uống
             </span>
           </p>
-          <h2 className="text-[1.85rem] font-extrabold tracking-tight">
-            4 Khay Thuốc Thông Minh ({confirmedCount}/{totalCount} đã xác nhận uống · {dispensedWaitingCount} đã phát chờ uống)
+          <h2 className="text-[1.75rem] sm:text-[1.85rem] font-extrabold tracking-tight">
+            Quản Lý Thuốc ({confirmedCount}/{totalCount} đã xác nhận uống · {dispensedWaitingCount} chờ xác nhận)
           </h2>
         </div>
 
@@ -240,24 +250,18 @@ export function WebMedicationFourTraysSection({
           <button
             type="button"
             onClick={() => void handleSaveAll()}
-            disabled={saving || !isAdmin}
-            className="min-h-[44px] px-4 py-2 rounded-xl bg-[#0D9488] hover:bg-[#0F766E] disabled:opacity-50 text-white font-bold text-[0.9rem] flex items-center gap-2 shadow-sm whitespace-nowrap"
+            disabled={saving || !canEditSchedule}
+            className="min-h-[46px] px-4 py-2 rounded-xl bg-[#0D9488] hover:bg-[#0F766E] disabled:opacity-50 text-white font-bold text-[0.92rem] flex items-center gap-2 shadow-sm whitespace-nowrap"
           >
             <Save className="w-4 h-4 shrink-0" aria-hidden="true" />
-            <span>
-              {saving
-                ? 'Đang đồng bộ...'
-                : dataMode === 'REAL'
-                  ? 'Đồng bộ lịch xuống ESP32'
-                  : 'Lưu lịch mô phỏng'}
-            </span>
+            <span>{saving ? 'Đang đồng bộ...' : 'Lưu & Đồng bộ lịch thuốc'}</span>
           </button>
 
           <button
             type="button"
             onClick={() => void handleReset()}
-            disabled={resetting || !isAdmin}
-            className={`min-h-[44px] px-3.5 py-2 rounded-xl border text-[0.88rem] font-bold flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50 ${
+            disabled={resetting || !canEditSchedule}
+            className={`min-h-[46px] px-4 py-2 rounded-xl border text-[0.9rem] font-bold flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50 ${
               darkMode
                 ? 'bg-slate-800 border-slate-600 text-slate-200 hover:bg-slate-700'
                 : 'bg-slate-100 border-slate-200 text-[#334155] hover:bg-slate-200'
@@ -266,46 +270,33 @@ export function WebMedicationFourTraysSection({
             <RotateCcw className="w-4 h-4 shrink-0" aria-hidden="true" />
             <span>{resetting ? 'Đang đặt lại...' : 'Đặt lại ngày mới'}</span>
           </button>
-
-          <button
-            type="button"
-            onClick={onOpenSettings}
-            className={`min-h-[44px] px-3.5 py-2 rounded-xl border text-[0.88rem] font-bold flex items-center gap-1.5 whitespace-nowrap ${
-              darkMode
-                ? 'bg-slate-800 border-slate-600 text-teal-300 hover:bg-slate-700'
-                : 'bg-[#F0FDFA] border-teal-200 text-[#0F766E] hover:bg-teal-50'
-            }`}
-          >
-            <Settings className="w-4 h-4 shrink-0" aria-hidden="true" />
-            <span>Cài đặt ESP32</span>
-          </button>
         </div>
       </div>
 
-      {/* RBAC Notice for Non-Admins */}
-      {!isAdmin && (
+      {/* RBAC Notice for Viewing/Confirming Only */}
+      {!canEditSchedule && (
         <div className="rounded-2xl border border-amber-300 bg-[#FFFBEB] dark:bg-amber-950/40 dark:border-amber-800 px-5 py-3.5 text-[#92400E] dark:text-amber-200 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5 text-[0.92rem] font-bold">
+          <div className="flex items-center gap-2.5 text-[0.94rem] font-bold">
             <Lock className="w-5 h-5 shrink-0" aria-hidden="true" />
             <span>
-              Vai trò hiện tại chỉ có quyền <strong>Xem lịch &amp; Xác nhận đã uống thuốc</strong>. Để thêm/sửa/xóa lịch hoặc đẩy khay phần cứng, vui lòng đăng nhập Quản trị viên (Admin).
+              Chế độ hiện tại cho phép <strong>Xem lịch &amp; Bấm xác nhận đã uống thuốc</strong>. Để thêm hoặc sửa lịch thuốc, vui lòng đăng nhập tài khoản Người chăm sóc hoặc Quản trị viên.
             </span>
           </div>
           {onOpenAuth && (
             <button
               type="button"
               onClick={onOpenAuth}
-              className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-[#0D9488] text-white font-bold text-[0.84rem] whitespace-nowrap"
+              className="min-h-[42px] px-4 py-1.5 rounded-xl bg-[#0D9488] text-white font-bold text-[0.88rem] whitespace-nowrap"
             >
-              Đăng nhập / Đăng ký Admin
+              Đăng nhập Người chăm sóc / Admin
             </button>
           )}
         </div>
       )}
 
-      {/* 6-State Medication Lifecycle Explanation */}
+      {/* Clear 7-State Medication Lifecycle Explanation */}
       <div
-        className={`rounded-2xl border p-4 grid grid-cols-1 md:grid-cols-3 gap-3 text-[0.88rem] ${
+        className={`rounded-2xl border p-4 grid grid-cols-1 md:grid-cols-3 gap-3 text-[0.9rem] ${
           darkMode
             ? 'bg-slate-900 border-slate-700 text-slate-200'
             : 'bg-[#F0FDFA] border-teal-200 text-[#134E4A]'
@@ -314,19 +305,19 @@ export function WebMedicationFourTraysSection({
         <div className="flex items-start gap-2.5">
           <Clock className="w-5 h-5 text-[#0D9488] shrink-0 mt-0.5" aria-hidden="true" />
           <span>
-            <strong>Chờ → Đến giờ → Đang phát:</strong> Tới khung giờ cài đặt, Servo đẩy khay ra, bật đèn LED và phát loa nhắc.
+            <strong>Chờ → Đến giờ → Đang đẩy khay:</strong> Tới giờ hẹn, Servo quay đẩy khay ra, bật đèn và loa nhắc.
           </span>
         </div>
         <div className="flex items-start gap-2.5">
           <Lightbulb className="w-5 h-5 text-[#D97706] shrink-0 mt-0.5" aria-hidden="true" />
           <span>
-            <strong>Đã phát (Chờ uống) vs Phát thất bại:</strong> Khay đã đẩy ra chưa đồng nghĩa người bệnh đã uống. Nếu kẹt khay sẽ báo <em>Phát thất bại</em>.
+            <strong>Đã phát (IR):</strong> Cảm biến hồng ngoại xác nhận thuốc đã rời khay ở mức phần cứng — <em>chưa tự kết luận đã uống</em>.
           </span>
         </div>
         <div className="flex items-start gap-2.5">
           <Radio className="w-5 h-5 text-[#0056B3] shrink-0 mt-0.5" aria-hidden="true" />
           <span>
-            <strong>Đã xác nhận uống:</strong> Chỉ ghi nhận khi cảm biến hồng ngoại báo đã lấy thuốc hoặc người chăm sóc xác nhận uống.
+            <strong>Đã xác nhận uống vs Bỏ lỡ:</strong> Chỉ hoàn tất khi bấm nút xác nhận uống. Quá giờ chưa xác nhận sẽ chuyển <em>Đã quá giờ</em>.
           </span>
         </div>
       </div>
@@ -343,47 +334,59 @@ export function WebMedicationFourTraysSection({
       {activeAlarmCount > 0 && (
         <div
           role="alert"
-          className="rounded-2xl bg-[#FFFBEB] border-2 border-[#D97706] px-5 py-4 text-[#92400E] flex flex-wrap items-center justify-between gap-3 shadow-sm"
+          className="rounded-2xl bg-[#FFFBEB] border-2 border-[#D97706] px-5 py-4 text-[#92400E] flex items-center gap-3 font-extrabold text-[1rem] shadow-sm"
         >
-          <div className="flex items-center gap-3 font-extrabold text-[1rem]">
-            <span className="w-4 h-4 rounded-full bg-[#DC2626] animate-ping shrink-0" />
-            <span>
-              Đang có {activeAlarmCount} khay ở trạng thái Đã phát (LED sáng &amp; Loa nhắc) — chờ cảm biến hồng ngoại hoặc người chăm sóc xác nhận đã uống!
-            </span>
-          </div>
+          <BellRing className="w-5 h-5 text-[#DC2626] shrink-0" aria-hidden="true" />
+          <span>
+            Đang có {activeAlarmCount} khay đã đẩy ra (đèn LED &amp; loa đang nhắc) — chờ lấy thuốc khỏi khay và xác nhận đã uống.
+          </span>
         </div>
       )}
 
-      {/* 4 Tray Panels (Sáng, Trưa, Chiều, Tối) */}
+      {/* 4 Tray Panels (Khay 1: Sáng, Khay 2: Trưa, Khay 3: Chiều, Khay 4: Tối) */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         {DAY_PERIODS.map((period) => {
           const trayNumber = getTrayNumberForPeriod(period);
           const packs = grouped[period];
+          const irDetected = getIrDetectedForTray(trayNumber);
 
           return (
             <section
               key={period}
-              aria-label={`Khay ${trayNumber} - Buổi ${period}`}
+              aria-label={`Khay ${trayNumber}: ${period}`}
               className={`rounded-[24px] border p-5 sm:p-6 shadow-sm flex flex-col gap-4 ${cardSurface}`}
             >
               <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200/70 pb-3">
-                <div className="flex items-center gap-2.5">
-                  <span className="px-3 py-1 rounded-xl bg-[#0D9488] text-white font-extrabold text-[0.9rem]">
-                    Khay {trayNumber} · Buổi {period}
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <span className="px-3 py-1 rounded-xl bg-[#0D9488] text-white font-extrabold text-[0.92rem]">
+                    Khay {trayNumber}: {period}
                   </span>
-                  <span className="text-[0.86rem] font-bold opacity-75">
-                    ({packs.length} lịch)
+                  <span
+                    className={`text-[0.82rem] font-bold flex items-center gap-1 ${
+                      irDetected
+                        ? 'text-[#0D9488]'
+                        : darkMode
+                          ? 'text-slate-400'
+                          : 'text-[#475569]'
+                    }`}
+                  >
+                    <Radio className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    <span>
+                      {irDetected
+                        ? 'Cảm biến IR: Đã phát hiện lấy khỏi khay'
+                        : 'Cảm biến IR: Chưa kích hoạt'}
+                    </span>
                   </span>
                 </div>
 
-                {isAdmin && (
+                {canEditSchedule && (
                   <button
                     type="button"
                     onClick={() => handleAddPackInPeriod(period)}
-                    className="min-h-[38px] px-3 py-1.5 rounded-xl bg-[#EFF6FF] hover:bg-[#DBEAFE] border border-[#0284C7]/30 text-[#0056B3] font-bold text-[0.84rem] flex items-center gap-1.5 whitespace-nowrap"
+                    className="min-h-[40px] px-3 py-1.5 rounded-xl bg-[#EFF6FF] hover:bg-[#DBEAFE] border border-[#0284C7]/30 text-[#0056B3] font-bold text-[0.84rem] flex items-center gap-1.5 whitespace-nowrap"
                   >
                     <Plus className="w-4 h-4 shrink-0" aria-hidden="true" />
-                    <span>Thêm lịch thuốc</span>
+                    <span>Thêm lịch</span>
                   </button>
                 )}
               </div>
@@ -391,7 +394,7 @@ export function WebMedicationFourTraysSection({
               <div className="flex flex-col gap-4">
                 {packs.map((dose, idx) => {
                   const isBusy = busyId === dose.id;
-                  const canDelete = isAdmin && packs.length > 1;
+                  const canDelete = canEditSchedule && packs.length > 1;
                   const stateMeta = getDispenseStateMeta(dose);
 
                   const toneBadgeClass =
@@ -399,50 +402,65 @@ export function WebMedicationFourTraysSection({
                       ? 'bg-[#16A34A] text-white'
                       : stateMeta.tone === 'red'
                         ? 'bg-[#DC2626] text-white'
-                        : stateMeta.tone === 'teal'
-                          ? 'bg-[#0D9488] text-white'
-                          : stateMeta.tone === 'blue'
-                            ? 'bg-[#0056B3] text-white'
-                            : stateMeta.tone === 'amber'
-                              ? 'bg-[#D97706] text-white'
-                              : 'bg-slate-200 text-[#334155]';
+                        : stateMeta.tone === 'orange'
+                          ? 'bg-[#C2410C] text-white'
+                          : stateMeta.tone === 'teal'
+                            ? 'bg-[#0D9488] text-white'
+                            : stateMeta.tone === 'blue'
+                              ? 'bg-[#0056B3] text-white'
+                              : stateMeta.tone === 'amber'
+                                ? 'bg-[#D97706] text-white'
+                                : 'bg-slate-200 text-[#334155]';
 
                   return (
                     <article
                       key={dose.id}
-                      className={`rounded-2xl border-2 p-4 flex flex-col gap-3 transition-all ${
-                        stateMeta.state === 'failed'
+                      className={`rounded-2xl border-2 p-4 flex flex-col gap-3 transition-colors ${
+                        stateMeta.state === 'DISPENSE_FAILED'
                           ? 'bg-[#FEF2F2] border-[#DC2626] text-[#0F172A]'
-                          : stateMeta.state === 'dispensed' || dose.alarmActive
-                            ? 'bg-[#FFFBEB] border-[#D97706] text-[#0F172A]'
-                            : stateMeta.state === 'confirmed_taken'
-                              ? darkMode
-                                ? 'bg-[#052E16]/40 border-[#16A34A]/50'
-                                : 'bg-[#F0FDF4] border-[#16A34A]/40'
-                              : subCardSurface
+                          : stateMeta.state === 'MISSED'
+                            ? 'bg-[#FFF7ED] border-[#EA580C] text-[#0F172A]'
+                            : stateMeta.state === 'DISPENSED' ||
+                                stateMeta.state === 'DISPENSING' ||
+                                dose.alarmActive
+                              ? 'bg-[#FFFBEB] border-[#D97706] text-[#0F172A]'
+                              : stateMeta.state === 'USER_CONFIRMED'
+                                ? darkMode
+                                  ? 'bg-[#052E16]/40 border-[#16A34A]/50'
+                                  : 'bg-[#F0FDF4] border-[#16A34A]/40'
+                                : subCardSurface
                       }`}
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div>
-                          <span className="font-extrabold text-[0.95rem] text-[#0056B3] dark:text-sky-300">
-                            Lịch #{idx + 1} · Khay {trayNumber}
+                          <span className="font-extrabold text-[0.98rem] text-[#0056B3] dark:text-sky-300">
+                            Cữ #{idx + 1} · Khay {trayNumber} ({period})
                           </span>
-                          <p className="text-[0.8rem] opacity-80">{stateMeta.description}</p>
+                          <p className="text-[0.84rem] opacity-85 mt-0.5">
+                            {stateMeta.description}
+                          </p>
                         </div>
 
                         <div className="flex items-center gap-2">
                           <span
-                            className={`px-2.5 py-1 rounded-lg text-[0.78rem] font-extrabold flex items-center gap-1.5 ${toneBadgeClass}`}
+                            className={`px-3 py-1 rounded-lg text-[0.8rem] font-extrabold flex items-center gap-1.5 ${toneBadgeClass}`}
                           >
-                            {stateMeta.state === 'confirmed_taken' && (
+                            {stateMeta.state === 'USER_CONFIRMED' && (
                               <CheckCircle2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                             )}
-                            {(stateMeta.state === 'dispensed' ||
-                              stateMeta.state === 'dispensing') && (
+                            {(stateMeta.state === 'DISPENSED' ||
+                              stateMeta.state === 'DISPENSING') && (
                               <Volume2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                             )}
-                            {stateMeta.state === 'failed' && (
+                            {(stateMeta.state === 'DISPENSE_FAILED' ||
+                              stateMeta.state === 'MISSED') && (
                               <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                            )}
+                            {stateMeta.state === 'MEDICINE_DUE' && (
+                              <BellRing className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                            )}
+                            {stateMeta.state === 'WAITING' && (
+                              <Clock className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                             )}
                             <span>{stateMeta.label}</span>
                           </span>
@@ -451,7 +469,7 @@ export function WebMedicationFourTraysSection({
                               type="button"
                               onClick={() => handleRemovePack(dose.id, period)}
                               aria-label={`Xóa lịch ${dose.medicineName}`}
-                              className="min-w-[34px] min-h-[34px] rounded-lg border border-red-200 bg-white text-[#DC2626] hover:bg-red-50 flex items-center justify-center"
+                              className="min-w-[38px] min-h-[38px] rounded-lg border border-red-200 bg-white text-[#DC2626] hover:bg-red-50 flex items-center justify-center"
                             >
                               <Trash2 className="w-4 h-4" aria-hidden="true" />
                             </button>
@@ -459,69 +477,44 @@ export function WebMedicationFourTraysSection({
                         </div>
                       </div>
 
-                      {/* Time, Quantity, Servo Angle */}
-                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                      {/* Time & Quantity */}
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                         <div>
                           <label
                             htmlFor={`time-${dose.id}`}
-                            className="block text-[0.78rem] font-bold opacity-80 mb-1"
+                            className="block text-[0.82rem] font-bold opacity-85 mb-1"
                           >
-                            Giờ uống
+                            Giờ uống thuốc
                           </label>
                           <input
                             id={`time-${dose.id}`}
                             type="time"
-                            disabled={!isAdmin}
+                            disabled={!canEditSchedule}
                             value={dose.time}
                             onChange={(e) =>
                               updateDoseField(dose.id, 'time', e.target.value)
                             }
-                            className={`w-full min-h-[42px] rounded-xl border px-2.5 text-[0.95rem] font-bold tabular-nums ${inputSurface}`}
+                            className={`w-full min-h-[44px] rounded-xl border px-3 text-[0.98rem] font-bold tabular-nums ${inputSurface}`}
                           />
                         </div>
 
                         <div>
                           <label
                             htmlFor={`qty-${dose.id}`}
-                            className="block text-[0.78rem] font-bold opacity-80 mb-1"
+                            className="block text-[0.82rem] font-bold opacity-85 mb-1"
                           >
                             Số lượng
                           </label>
                           <input
                             id={`qty-${dose.id}`}
                             type="text"
-                            disabled={!isAdmin}
+                            disabled={!canEditSchedule}
                             value={dose.quantity || '1 viên'}
                             onChange={(e) =>
                               updateDoseField(dose.id, 'quantity', e.target.value)
                             }
                             placeholder="VD: 1 viên"
-                            className={`w-full min-h-[42px] rounded-xl border px-2.5 text-[0.92rem] font-semibold ${inputSurface}`}
-                          />
-                        </div>
-
-                        <div>
-                          <label
-                            htmlFor={`angle-${dose.id}`}
-                            className="block text-[0.78rem] font-bold opacity-80 mb-1"
-                          >
-                            Góc Servo (°)
-                          </label>
-                          <input
-                            id={`angle-${dose.id}`}
-                            type="number"
-                            disabled={!isAdmin}
-                            min={0}
-                            max={180}
-                            value={dose.servoAngle}
-                            onChange={(e) =>
-                              updateDoseField(
-                                dose.id,
-                                'servoAngle',
-                                Number(e.target.value)
-                              )
-                            }
-                            className={`w-full min-h-[42px] rounded-xl border px-2.5 text-[0.92rem] tabular-nums ${inputSurface}`}
+                            className={`w-full min-h-[44px] rounded-xl border px-3 text-[0.95rem] font-semibold ${inputSurface}`}
                           />
                         </div>
                       </div>
@@ -529,43 +522,43 @@ export function WebMedicationFourTraysSection({
                       <div>
                         <label
                           htmlFor={`med-${dose.id}`}
-                          className="block text-[0.78rem] font-bold opacity-80 mb-1"
+                          className="block text-[0.82rem] font-bold opacity-85 mb-1"
                         >
-                          Tên thuốc / Nhóm bệnh
+                          Tên thuốc / Nhóm thuốc
                         </label>
                         <input
                           id={`med-${dose.id}`}
                           type="text"
-                          disabled={!isAdmin}
+                          disabled={!canEditSchedule}
                           value={dose.medicineName}
                           onChange={(e) =>
                             updateDoseField(dose.id, 'medicineName', e.target.value)
                           }
                           placeholder="VD: Thuốc huyết áp + Bảo vệ dạ dày"
-                          className={`w-full min-h-[42px] rounded-xl border px-3 text-[0.94rem] font-semibold ${inputSurface}`}
+                          className={`w-full min-h-[44px] rounded-xl border px-3 text-[0.96rem] font-semibold ${inputSurface}`}
                         />
                       </div>
 
-                      {/* Instructions / Pre-meal Notes */}
+                      {/* Pre-meal Instructions */}
                       <div>
                         <label
                           htmlFor={`note-${dose.id}`}
-                          className="block text-[0.8rem] font-extrabold text-[#B45309] dark:text-amber-300 mb-1"
+                          className="block text-[0.82rem] font-extrabold text-[#B45309] dark:text-amber-300 mb-1"
                         >
-                          Hướng dẫn &amp; Lưu ý trước khi uống:
+                          Hướng dẫn trước khi uống:
                         </label>
                         <input
                           id={`note-${dose.id}`}
                           type="text"
-                          disabled={!isAdmin}
+                          disabled={!canEditSchedule}
                           value={dose.preMealNote}
                           onChange={(e) =>
                             updateDoseField(dose.id, 'preMealNote', e.target.value)
                           }
                           placeholder="Ví dụ: Cần ăn no trước khi uống thuốc này..."
-                          className={`w-full min-h-[42px] rounded-xl border px-3 text-[0.92rem] ${inputSurface}`}
+                          className={`w-full min-h-[44px] rounded-xl border px-3 text-[0.94rem] ${inputSurface}`}
                         />
-                        {isAdmin && (
+                        {canEditSchedule && (
                           <div className="flex flex-wrap gap-1.5 mt-1.5">
                             {PRE_MEAL_QUICK_NOTES.map((quick) => (
                               <button
@@ -574,7 +567,7 @@ export function WebMedicationFourTraysSection({
                                 onClick={() =>
                                   updateDoseField(dose.id, 'preMealNote', quick)
                                 }
-                                className={`px-2.5 py-1 rounded-lg text-[0.76rem] font-semibold border transition-colors ${
+                                className={`px-2.5 py-1 rounded-lg text-[0.78rem] font-semibold border transition-colors ${
                                   dose.preMealNote === quick
                                     ? 'bg-[#0D9488] text-white border-[#0D9488]'
                                     : darkMode
@@ -589,80 +582,85 @@ export function WebMedicationFourTraysSection({
                         )}
                       </div>
 
-                      {/* Dispense vs Confirmed Taken Actions */}
+                      {/* Hardware Dispense vs Explicit User Taken Confirmation */}
                       <div className="flex flex-wrap items-center gap-2 pt-1">
-                        {stateMeta.state === 'confirmed_taken' ? (
+                        {stateMeta.state === 'USER_CONFIRMED' ? (
                           <button
                             type="button"
                             disabled
                             aria-disabled="true"
-                            className="min-h-[44px] flex-1 rounded-xl bg-[#16A34A] text-white px-3 py-2 font-bold text-[0.88rem] flex items-center justify-center gap-2 cursor-not-allowed opacity-95"
+                            className="min-h-[46px] flex-1 rounded-xl bg-[#16A34A] text-white px-4 py-2 font-bold text-[0.92rem] flex items-center justify-center gap-2 cursor-not-allowed opacity-95"
                           >
                             <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
                             <span>
                               Đã xác nhận uống ({dose.takenAt || 'xong'})
-                              {dose.dispensedAt ? ` · Phát lúc ${dose.dispensedAt}` : ''}
+                              {dose.irClearedAt ? ` · IR qua khay ${dose.irClearedAt}` : ''}
                             </span>
                             <Lock className="w-4 h-4 shrink-0" aria-hidden="true" />
                           </button>
-                        ) : stateMeta.state === 'dispensed' ||
-                          stateMeta.state === 'dispensing' ||
-                          dose.alarmActive ? (
-                          <>
-                            <button
-                              type="button"
-                              onClick={() => void handleAction(dose.id, onIrCleared)}
-                              disabled={isBusy}
-                              className="min-h-[46px] flex-1 rounded-xl bg-[#16A34A] hover:bg-[#15803D] text-white px-4 py-2 font-extrabold text-[0.9rem] flex items-center justify-center gap-2 shadow-md"
-                            >
-                              <Radio className="w-5 h-5 shrink-0" aria-hidden="true" />
-                              <span>
-                                {isBusy
-                                  ? 'Đang xác nhận...'
-                                  : 'Xác nhận đã uống thuốc (IR / Chăm sóc)'}
-                              </span>
-                            </button>
-                            {isAdmin && (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  void handleAction(dose.id, (id) =>
-                                    onMarkDispenseFailed(id, 'Cảm biến không thấy thuốc rơi ra khay')
-                                  )
-                                }
-                                disabled={isBusy}
-                                className="min-h-[44px] rounded-xl bg-[#FEF2F2] border border-red-300 text-[#DC2626] hover:bg-red-100 px-3 py-2 font-bold text-[0.84rem]"
-                              >
-                                Báo phát thất bại
-                              </button>
-                            )}
-                          </>
                         ) : (
                           <>
-                            {isAdmin && (
-                              <button
-                                type="button"
-                                onClick={() => void handleAction(dose.id, onTriggerAlarm)}
-                                disabled={isBusy}
-                                className="min-h-[44px] flex-1 rounded-xl bg-[#D97706] hover:bg-[#B45309] text-white px-3 py-2 font-bold text-[0.88rem] flex items-center justify-center gap-2"
-                              >
-                                <BellRing className="w-4 h-4 shrink-0" aria-hidden="true" />
-                                <span>
-                                  {stateMeta.state === 'failed'
-                                    ? 'Thử đẩy lại khay (Đang phát)'
-                                    : 'Đẩy khay thuốc (Đã phát)'}
-                                </span>
-                              </button>
-                            )}
+                            {/* Explicit Confirm Taken button — the ONLY path to USER_CONFIRMED */}
                             <button
                               type="button"
                               onClick={() => void handleAction(dose.id, onTakeDose)}
                               disabled={isBusy}
-                              className="min-h-[44px] rounded-xl bg-[#0056B3] hover:bg-[#0284C7] text-white px-4 py-2 font-bold text-[0.88rem] flex items-center justify-center gap-1.5"
+                              className="min-h-[46px] flex-1 rounded-xl bg-[#16A34A] hover:bg-[#15803D] text-white px-4 py-2 font-extrabold text-[0.92rem] flex items-center justify-center gap-2 shadow-sm"
                             >
-                              <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
-                              <span>Xác nhận đã uống</span>
+                              <CheckCircle2 className="w-5 h-5 shrink-0" aria-hidden="true" />
+                              <span>
+                                {isBusy ? 'Đang lưu...' : 'Xác nhận đã uống thuốc'}
+                              </span>
                             </button>
+
+                            {isAdmin &&
+                              stateMeta.state !== 'DISPENSED' &&
+                              stateMeta.state !== 'DISPENSING' && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void handleAction(dose.id, onTriggerAlarm)
+                                  }
+                                  disabled={isBusy}
+                                  className="min-h-[46px] rounded-xl bg-[#D97706] hover:bg-[#B45309] text-white px-3.5 py-2 font-bold text-[0.88rem] flex items-center justify-center gap-1.5"
+                                >
+                                  <BellRing className="w-4 h-4 shrink-0" aria-hidden="true" />
+                                  <span>Đẩy khay</span>
+                                </button>
+                              )}
+
+                            {isAdmin &&
+                              (stateMeta.state === 'DISPENSED' ||
+                                stateMeta.state === 'DISPENSING' ||
+                                dose.alarmActive) && (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      void handleAction(dose.id, onIrCleared)
+                                    }
+                                    disabled={isBusy}
+                                    className="min-h-[46px] rounded-xl bg-[#0D9488] hover:bg-[#0F766E] text-white px-3 py-2 font-bold text-[0.86rem]"
+                                  >
+                                    Xác nhận IR lấy thuốc
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      void handleAction(dose.id, (id) =>
+                                        onMarkDispenseFailed(
+                                          id,
+                                          'Cảm biến không thấy thuốc rời khay'
+                                        )
+                                      )
+                                    }
+                                    disabled={isBusy}
+                                    className="min-h-[46px] rounded-xl bg-[#FEF2F2] border border-red-300 text-[#DC2626] hover:bg-red-100 px-3 py-2 font-bold text-[0.86rem]"
+                                  >
+                                    Báo phát thất bại
+                                  </button>
+                                </>
+                              )}
                           </>
                         )}
                       </div>
@@ -680,7 +678,7 @@ export function WebMedicationFourTraysSection({
         <div className="flex items-center justify-between gap-3">
           <h3 className="text-[1.18rem] font-extrabold flex items-center gap-2">
             <History className="w-5 h-5 text-[#0D9488]" aria-hidden="true" />
-            <span>Lịch sử cấp phát &amp; xác nhận uống thuốc ({dataMode})</span>
+            <span>Lịch sử cấp phát &amp; xác nhận uống thuốc</span>
           </h3>
           <span className="text-[0.84rem] font-bold opacity-75 tabular-nums">
             {dispenseHistory.length} sự kiện
@@ -688,14 +686,14 @@ export function WebMedicationFourTraysSection({
         </div>
 
         {dispenseHistory.length === 0 ? (
-          <p className="text-[0.92rem] opacity-75 font-medium">
-            Chưa có lịch sử cấp phát nào được ghi nhận ở chế độ {dataMode}.
+          <p className="text-[0.94rem] opacity-75 font-medium">
+            Chưa có lịch sử cấp phát thuốc nào được ghi nhận.
           </p>
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse text-[0.88rem]">
+            <table className="w-full text-left border-collapse text-[0.9rem]">
               <thead>
-                <tr className="border-b border-slate-200 dark:border-slate-700 text-[0.78rem] uppercase opacity-75">
+                <tr className="border-b border-slate-200 dark:border-slate-700 text-[0.8rem] uppercase opacity-75">
                   <th className="py-2.5 pr-4 font-extrabold">Thời gian</th>
                   <th className="py-2.5 pr-4 font-extrabold">Khay / Buổi</th>
                   <th className="py-2.5 pr-4 font-extrabold">Thuốc &amp; Số lượng</th>
@@ -704,7 +702,7 @@ export function WebMedicationFourTraysSection({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200/60 dark:divide-slate-800">
-                {dispenseHistory.slice(0, 12).map((row) => {
+                {dispenseHistory.slice(0, 15).map((row) => {
                   const meta = getDispenseStateMeta({
                     id: row.id,
                     trayNumber: row.trayNumber,
@@ -715,7 +713,7 @@ export function WebMedicationFourTraysSection({
                     preMealNote: '',
                     servoAngle: 0,
                     dispenseState: row.state,
-                    taken: row.state === 'confirmed_taken',
+                    taken: row.state === 'USER_CONFIRMED',
                   });
                   return (
                     <tr key={row.id}>
@@ -754,15 +752,15 @@ export function WebMedicationFourTraysSection({
           <div className="flex items-center gap-2.5 text-[0.92rem] font-bold">
             <Cpu className="w-5 h-5 shrink-0" aria-hidden="true" />
             <span>
-              Tín hiệu ESP32 gần nhất:{' '}
+              Lệnh gần nhất gửi tới {DEFAULT_DEVICE_ID}:{' '}
               {state.pendingEsp32Commands
                 .slice(0, 3)
                 .map((c) =>
                   c.type === 'STOP_ALARM'
-                    ? `STOP_ALARM Khay #${c.trayNumber} (IR xác nhận đã lấy)`
+                    ? `STOP_ALARM Khay #${c.trayNumber}`
                     : c.type === 'SET_FAN'
                       ? `SET_FAN (${c.fanMode}, Mức ${c.fanLevel})`
-                      : `OPEN_TRAY Khay #${c.trayNumber} (${c.servoAngle}° · LED ON · Loa ON)`
+                      : `OPEN_TRAY Khay #${c.trayNumber} (${c.servoAngle}°)`
                 )
                 .join(' · ')}
             </span>
