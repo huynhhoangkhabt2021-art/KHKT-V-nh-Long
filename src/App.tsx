@@ -8,6 +8,8 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { SosOverlay } from './components/SosOverlay';
+import { WebActivityHistorySection } from './components/web/WebActivityHistorySection';
+import { WebAlertCenterSection } from './components/web/WebAlertCenterSection';
 import { WebAuthModal } from './components/web/WebAuthModal';
 import { WebDoctorAiSection } from './components/web/WebDoctorAiSection';
 import { WebFamilySmsAlertModal } from './components/web/WebFamilySmsAlertModal';
@@ -24,24 +26,39 @@ import { WebSensorsAndAutoPurifierSection } from './components/web/WebSensorsAnd
 import { WebSettingsSection } from './components/web/WebSettingsSection';
 import { WebSosEmergencySection } from './components/web/WebSosEmergencySection';
 import type {
+  ActivityEventType,
+  ActivityHistoryEntry,
+  AlertCategory,
+  AlertCenterItem,
+  AlertStatus,
   AppView,
   AuthUser,
+  DataMode,
+  DispenseHistoryEntry,
   EmergencyMedicalCard,
+  EnvironmentHistoryPoint,
   EnvironmentReading,
   FamilyHealthAlert,
+  FanMode,
   FeelingMood,
   HardwareAlertState,
   MedicalRecordProfile,
+  MedicationDispenseState,
   MedicationDose,
+  PurifierLevel,
   SmartHealthState,
   SosContact,
+  SyncStatusState,
 } from './types/health';
 import {
   clearHardwareAlertOnRtdb,
   subscribeRtdbAlerts,
   subscribeRtdbPillBox,
   subscribeRtdbSensors,
+  updateHardwareAlertStatusOnRtdb,
+  writeFanCommandToRtdb,
   writeHardwareAlertToRtdb,
+  writeHistoryLogToRtdb,
   writePillBoxToRtdb,
   writeSensorsToRtdb,
 } from './services/firebaseRtdbService';
@@ -51,7 +68,6 @@ import {
   addCustomDocItem,
   clearTrayIr,
   deleteCustomDocItem,
-  fetchCurrentUser,
   fetchHealthState,
   logoutSession,
   notifyPoorHealthAlert,
@@ -65,15 +81,23 @@ import {
 } from './services/smartHealthClient';
 import {
   buildSmsHref,
+  computeAutoPurifierState,
   createSeedSmartHealthState,
   findDueTrayAlarms,
   formatClockTime,
 } from './utils/healthLogic';
 import { speakVietnamese, stopSpeaking } from './utils/speech';
+import {
+  ALERT_CATEGORY_LABELS,
+  canPerformAdminAction,
+  createInitialSimulationData,
+  evaluateEsp32ConnectionStatus,
+  formatDateKey,
+} from './utils/telemetryModeLogic';
 
 const FONT_STORAGE_KEY = 'smart_healthcare_web_font_size';
-const AUTH_TOKEN_KEY = 'smart_healthcare_auth_token';
 const DARK_MODE_KEY = 'smart_healthcare_dark_mode';
+const DATA_MODE_KEY = 'smart_healthcare_data_mode';
 
 function playAlertChime() {
   if (typeof window === 'undefined') return;
@@ -99,7 +123,7 @@ function playAlertChime() {
       void ctx.close().catch(() => undefined);
     }, 450);
   } catch {
-    // Ignore autoplay restriction errors in headless browsers
+    // Ignore autoplay restrictions
   }
 }
 
@@ -110,22 +134,34 @@ function triggerBrowserWebNotification(alert: FamilyHealthAlert) {
       new window.Notification(alert.title, { body: alert.message });
     }
   } catch {
-    // Ignore browser notification restrictions
+    // Ignore notification restrictions
   }
 }
 
+const ACTIVITY_TYPE_LABELS: Record<ActivityEventType, string> = {
+  environment: 'Môi trường',
+  dispense: 'Phát thuốc',
+  fan: 'Tốc độ quạt',
+  alert: 'Cảnh báo',
+};
+
 export default function App() {
   const [activeView, setActiveView] = useState<AppView>('home');
-  const [authToken, setAuthToken] = useState<string | null>(() => {
-    if (typeof window === 'undefined') return null;
-    return window.localStorage.getItem(AUTH_TOKEN_KEY);
-  });
+  // Session token kept strictly in React memory (never persisted to localStorage)
+  const [authToken, setAuthToken] = useState<string | null>(null);
   const [user, setUser] = useState<AuthUser | null>(null);
   const [authModalOpen, setAuthModalOpen] = useState(false);
 
   const [darkMode, setDarkMode] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
     return window.localStorage.getItem(DARK_MODE_KEY) === 'true';
+  });
+
+  const [dataMode, setDataMode] = useState<DataMode>(() => {
+    if (typeof window === 'undefined') return 'REAL';
+    return window.localStorage.getItem(DATA_MODE_KEY) === 'SIMULATION'
+      ? 'SIMULATION'
+      : 'REAL';
   });
 
   const [sosOpen, setSosOpen] = useState(false);
@@ -138,23 +174,162 @@ export default function App() {
     return saved >= 15 && saved <= 22 ? saved : 16;
   });
 
+  // Base persisted portal state (contacts, docs, medical record, REAL doses)
   const [healthState, setHealthState] = useState<SmartHealthState | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
+
+  // Strict REAL mode telemetry/history/alerts
   const [hasLiveSensorData, setHasLiveSensorData] = useState(false);
+  const [explicitEsp32Online, setExplicitEsp32Online] = useState<boolean | null>(null);
+  const [realFanMode, setRealFanMode] = useState<FanMode>('auto');
+  const [realSensorHistory, setRealSensorHistory] = useState<EnvironmentHistoryPoint[]>([]);
+  const [realAlerts, setRealAlerts] = useState<AlertCenterItem[]>([]);
+  const [realDispenseHistory, setRealDispenseHistory] = useState<DispenseHistoryEntry[]>([]);
+  const [realActivityHistory, setRealActivityHistory] = useState<ActivityHistoryEntry[]>([]);
+  const [clockTickMs, setClockTickMs] = useState(() => Date.now());
+
+  // Isolated SIMULATION mode workspace
+  const [simData, setSimData] = useState(() => createInitialSimulationData());
+
   const [rtdbError, setRtdbError] = useState<string | null>(null);
+  const [syncStatus, setSyncStatus] = useState<SyncStatusState>({
+    status: 'idle',
+    message: 'Chờ đồng bộ Firebase',
+    updatedAt: '--:--',
+  });
   const [hardwareAlert, setHardwareAlert] = useState<HardwareAlertState>({
     isAlert: false,
     message: '',
   });
-  const dosesRef = useRef<MedicationDose[]>([]);
-  dosesRef.current = healthState?.doses ?? [];
 
+  const dosesRef = useRef<MedicationDose[]>([]);
   const rtdbSensorsRef = useRef<{
     environment: EnvironmentReading;
     purifier: SmartHealthState['purifier'];
   } | null>(null);
   const rtdbDosesRef = useRef<MedicationDose[] | null>(null);
   const prevHardwareAlertRef = useRef<boolean>(false);
+  const prevOnlineStatusRef = useRef<boolean | null>(null);
+  const lastEnvSampleKeyRef = useRef<string>('');
+
+  const appendActivityLog = useCallback(
+    (
+      targetMode: DataMode,
+      params: {
+        type: ActivityEventType;
+        summary: string;
+        details: string;
+        severity?: 'info' | 'warning' | 'critical';
+        device_id?: string;
+        source?: string;
+        syncToRtdb?: boolean;
+      }
+    ) => {
+      const now = new Date();
+      const entry: ActivityHistoryEntry = {
+        id: `act-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        type: params.type,
+        typeLabel: ACTIVITY_TYPE_LABELS[params.type],
+        summary: params.summary,
+        details: params.details,
+        severity: params.severity || 'info',
+        timestamp: formatClockTime(now),
+        dateKey: formatDateKey(now),
+        mode: targetMode,
+        device_id:
+          params.device_id ||
+          (targetMode === 'SIMULATION' ? 'sim-esp32-demo' : 'esp32-smart-health-01'),
+        source:
+          params.source || (targetMode === 'SIMULATION' ? 'simulation' : 'web-portal'),
+      };
+
+      if (targetMode === 'SIMULATION') {
+        setSimData((prev) => ({
+          ...prev,
+          activityHistory: [entry, ...prev.activityHistory].slice(0, 60),
+        }));
+      } else {
+        setRealActivityHistory((prev) => [entry, ...prev].slice(0, 60));
+        if (params.syncToRtdb) {
+          void writeHistoryLogToRtdb({
+            type: entry.type,
+            summary: entry.summary,
+            details: entry.details,
+            mode: entry.mode,
+            device_id: entry.device_id,
+            source: entry.source,
+            timestamp: entry.timestamp,
+          }).catch(() => undefined);
+        }
+      }
+    },
+    []
+  );
+
+  const pushCategorizedAlert = useCallback(
+    (
+      targetMode: DataMode,
+      params: {
+        category: AlertCategory;
+        severity: 'info' | 'warning' | 'critical';
+        title: string;
+        message: string;
+        device_id?: string;
+        source?: string;
+        dedupeUnresolvedSameTitle?: boolean;
+      }
+    ) => {
+      const now = new Date();
+      const newItem: AlertCenterItem = {
+        id: `al-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        category: params.category,
+        categoryLabel: ALERT_CATEGORY_LABELS[params.category],
+        severity: params.severity,
+        title: params.title,
+        message: params.message,
+        status: 'new',
+        timestamp: formatClockTime(now),
+        dateKey: formatDateKey(now),
+        mode: targetMode,
+        device_id:
+          params.device_id ||
+          (targetMode === 'SIMULATION' ? 'sim-esp32-demo' : 'esp32-smart-health-01'),
+        source:
+          params.source || (targetMode === 'SIMULATION' ? 'simulation' : 'system-monitor'),
+      };
+
+      const updater = (prev: AlertCenterItem[]) => {
+        if (
+          params.dedupeUnresolvedSameTitle &&
+          prev.some(
+            (a) =>
+              a.category === params.category &&
+              a.title === params.title &&
+              a.status !== 'resolved'
+          )
+        ) {
+          return prev;
+        }
+        return [newItem, ...prev].slice(0, 40);
+      };
+
+      if (targetMode === 'SIMULATION') {
+        setSimData((prev) => ({ ...prev, alerts: updater(prev.alerts) }));
+      } else {
+        setRealAlerts(updater);
+      }
+
+      appendActivityLog(targetMode, {
+        type: 'alert',
+        summary: `${ALERT_CATEGORY_LABELS[params.category]}: ${params.title}`,
+        details: params.message,
+        severity: params.severity,
+        device_id: newItem.device_id,
+        source: newItem.source,
+      });
+    },
+    [appendActivityLog]
+  );
 
   const mergeWithLiveRtdb = useCallback((base: SmartHealthState): SmartHealthState => {
     return {
@@ -175,12 +350,17 @@ export default function App() {
   }, [fontSize]);
 
   useEffect(() => {
+    document.documentElement.classList.toggle('dark', darkMode);
     window.localStorage.setItem(DARK_MODE_KEY, String(darkMode));
   }, [darkMode]);
 
+  useEffect(() => {
+    window.localStorage.setItem(DATA_MODE_KEY, dataMode);
+  }, [dataMode]);
+
   const handleSelectView = useCallback((view: AppView) => {
     setActiveView(view);
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    window.scrollTo({ top: 0, behavior: 'auto' });
   }, []);
 
   const fetchState = useCallback(async () => {
@@ -193,35 +373,9 @@ export default function App() {
     }
   }, [mergeWithLiveRtdb]);
 
-  // Load base profile/docs state & silently restore session if token exists
   useEffect(() => {
-    let active = true;
-    const initApp = async () => {
-      await fetchState();
-      if (!authToken) return;
-      try {
-        const result = await fetchCurrentUser(authToken);
-        if (!result) {
-          window.localStorage.removeItem(AUTH_TOKEN_KEY);
-          if (active) {
-            setAuthToken(null);
-            setUser(null);
-          }
-          return;
-        }
-        if (active) {
-          setUser(result.user);
-          if (result.state) setHealthState(mergeWithLiveRtdb(result.state));
-        }
-      } catch {
-        // Keep public portal usable even if auth check fails
-      }
-    };
-    void initApp();
-    return () => {
-      active = false;
-    };
-  }, [authToken, fetchState, mergeWithLiveRtdb]);
+    void fetchState();
+  }, [fetchState]);
 
   // Subscribe to all 3 Firebase Realtime Database branches: sensors, pillBox, alerts
   useEffect(() => {
@@ -232,19 +386,91 @@ export default function App() {
       setRtdbError(
         `Chưa đọc được nhánh /${branch} trên Firebase (${err.message}). Vui lòng kiểm tra Rules của Realtime Database.`
       );
+      setSyncStatus({
+        status: 'error',
+        message: `Lỗi đồng bộ /${branch}`,
+        updatedAt: formatClockTime(new Date()),
+      });
     };
 
     const unsubSensors = subscribeRtdbSensors(
-      ({ environment, purifier, hasLiveData }) => {
+      ({ environment, purifier, hasLiveData, explicitOnline }) => {
         setRtdbError(null);
         setHasLiveSensorData(hasLiveData);
+        setExplicitEsp32Online(explicitOnline);
+        setSyncStatus({
+          status: 'synced',
+          message: 'Đã đồng bộ Firebase',
+          updatedAt: formatClockTime(new Date()),
+        });
+
         if (hasLiveData) {
           rtdbSensorsRef.current = { environment, purifier };
+          if (environment.fanMode) {
+            setRealFanMode(environment.fanMode);
+          }
           setHealthState((prev) =>
             prev
               ? { ...prev, environment, purifier }
               : mergeWithLiveRtdb(createSeedSmartHealthState())
           );
+
+          const sampleKey = `${environment.timestamp || environment.updatedAt}|${environment.temperature}|${environment.humidity}|${environment.mq135Adc}`;
+          if (sampleKey !== lastEnvSampleKeyRef.current) {
+            lastEnvSampleKeyRef.current = sampleKey;
+            const now = new Date();
+            const pt: EnvironmentHistoryPoint = {
+              id: `real-pt-${Date.now()}`,
+              timestamp: environment.timestamp || now.toISOString(),
+              timeLabel: environment.updatedAt || formatClockTime(now),
+              temperature: environment.temperature,
+              humidity: environment.humidity,
+              mq135Adc: environment.mq135Adc ?? 0,
+              aqi: environment.aqi,
+              fanLevel: purifier.level,
+              mode: 'REAL',
+              device_id: environment.device_id || 'esp32-smart-health-01',
+              source: environment.source,
+            };
+            setRealSensorHistory((prev) => [...prev, pt].slice(-30));
+
+            appendActivityLog('REAL', {
+              type: 'environment',
+              summary: `DHT22 ${environment.temperature}°C / ${environment.humidity}% · MQ-135 ${environment.mq135Adc ?? 0} ADC`,
+              details: `Quạt: ${purifier.levelLabel}`,
+              device_id: pt.device_id,
+              source: pt.source,
+            });
+
+            if (environment.sensorError) {
+              pushCategorizedAlert('REAL', {
+                category: 'sensor_error',
+                severity: 'critical',
+                title: 'Lỗi cảm biến phần cứng ESP32',
+                message: environment.sensorError,
+                device_id: pt.device_id,
+                source: pt.source,
+                dedupeUnresolvedSameTitle: true,
+              });
+            }
+
+            if (
+              environment.aqi > 150 ||
+              (environment.mq135Adc ?? 0) > 2450 ||
+              environment.temperature > 34 ||
+              environment.humidity > 85
+            ) {
+              pushCategorizedAlert('REAL', {
+                category: 'env_abnormal',
+                severity: 'warning',
+                title: 'Môi trường phòng vượt ngưỡng an toàn',
+                message: `MQ-135 đạt ${environment.mq135Adc ?? 0} ADC (${environment.aqi} AQI), DHT22: ${environment.temperature}°C / ${environment.humidity}%.`,
+                device_id: pt.device_id,
+                source: pt.source,
+                dedupeUnresolvedSameTitle: true,
+              });
+            }
+          }
         }
       },
       handleRtdbErr('sensors')
@@ -254,6 +480,11 @@ export default function App() {
       emptyDoseTemplate,
       ({ doses, hasLiveData }) => {
         setRtdbError(null);
+        setSyncStatus({
+          status: 'synced',
+          message: 'Đã đồng bộ Firebase',
+          updatedAt: formatClockTime(new Date()),
+        });
         if (hasLiveData) {
           rtdbDosesRef.current = doses;
           setHealthState((prev) =>
@@ -273,24 +504,19 @@ export default function App() {
         if (alert.isAlert && !prevHardwareAlertRef.current) {
           playAlertChime();
           setSosOpen(true);
+          pushCategorizedAlert('REAL', {
+            category: alert.category || 'manual_sos',
+            severity: alert.severity || 'critical',
+            title: 'Cảnh báo khẩn cấp từ nhánh /alerts',
+            message: alert.message || 'Phát hiện tín hiệu SOS từ phần cứng!',
+            device_id: alert.device_id,
+            source: alert.source,
+          });
           speakVietnamese(
             alert.message
               ? `Cảnh báo khẩn cấp từ thiết bị: ${alert.message}`
               : 'Phát hiện tín hiệu cảnh báo khẩn cấp SOS từ thiết bị!'
           );
-          if (
-            typeof window !== 'undefined' &&
-            'Notification' in window &&
-            window.Notification.permission === 'granted'
-          ) {
-            try {
-              new window.Notification('KHẨN CẤP SOS TỪ THIẾT BỊ', {
-                body: alert.message || 'Phát hiện tín hiệu SOS từ phần cứng!',
-              });
-            } catch {
-              // Ignore notification restrictions
-            }
-          }
         }
         prevHardwareAlertRef.current = alert.isAlert;
       },
@@ -302,94 +528,391 @@ export default function App() {
       unsubPillBox();
       unsubAlerts();
     };
-  }, [mergeWithLiveRtdb]);
+  }, [appendActivityLog, mergeWithLiveRtdb, pushCategorizedAlert]);
 
-  const handleTriggerAlarm = useCallback(async (doseId: string) => {
-    const nextLocal = dosesRef.current.map((d) =>
-      d.id === doseId ? { ...d, alarmActive: true } : d
-    );
-    rtdbDosesRef.current = nextLocal;
-    setHealthState((prev) => (prev ? { ...prev, doses: nextLocal } : prev));
-    void writePillBoxToRtdb(nextLocal).catch(() => undefined);
-    const next = await triggerTrayAlarm(doseId);
-    setHealthState((prev) => ({
-      ...next,
-      ...(rtdbSensorsRef.current ?? {}),
-      doses: nextLocal,
-      ...(prev ? {} : {}),
-    }));
+  // Evaluate ESP32 Online/Offline & Medication Due Watchdog every 5s
+  const realConnection = evaluateEsp32ConnectionStatus({
+    mode: 'REAL',
+    hasLiveData: hasLiveSensorData,
+    receivedAtMs: healthState?.environment.receivedAtMs,
+    lastTimestamp:
+      healthState?.environment.timestamp || healthState?.environment.updatedAt,
+    explicitOnline: explicitEsp32Online,
+    nowMs: clockTickMs,
+  });
+
+  const activeConnection =
+    dataMode === 'SIMULATION'
+      ? evaluateEsp32ConnectionStatus({
+          mode: 'SIMULATION',
+          hasLiveData: true,
+          lastTimestamp: simData.environment.updatedAt,
+        })
+      : realConnection;
+
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      setClockTickMs(Date.now());
+    }, 5000);
+    return () => window.clearInterval(id);
   }, []);
 
-  const handleIrCleared = useCallback(async (doseId: string) => {
-    stopSpeaking();
-    const nowTime = formatClockTime(new Date());
-    const nextLocal = dosesRef.current.map((d) =>
-      d.id === doseId
-        ? { ...d, alarmActive: false, taken: true, takenAt: nowTime, irClearedAt: nowTime }
-        : d
-    );
-    rtdbDosesRef.current = nextLocal;
-    setHealthState((prev) => (prev ? { ...prev, doses: nextLocal } : prev));
-    void writePillBoxToRtdb(nextLocal).catch(() => undefined);
-    const next = await clearTrayIr({ doseId });
-    setHealthState({
-      ...next,
-      ...(rtdbSensorsRef.current ?? {}),
-      doses: nextLocal,
-    });
-  }, []);
-
-  const handleIrClearedByTrayNumber = useCallback(
-    async (trayNumber: 1 | 2 | 3 | 4) => {
-      stopSpeaking();
-      const nowTime = formatClockTime(new Date());
-      let cleared = false;
-      const nextLocal = dosesRef.current.map((d) => {
-        if (!cleared && d.trayNumber === trayNumber && (d.alarmActive || !d.taken)) {
-          cleared = true;
-          return {
-            ...d,
-            alarmActive: false,
-            taken: true,
-            takenAt: nowTime,
-            irClearedAt: nowTime,
-          };
-        }
-        return d;
+  // Track ESP32 Online -> Offline transition alert strictly in REAL mode
+  useEffect(() => {
+    if (dataMode !== 'REAL') return;
+    if (prevOnlineStatusRef.current === true && !realConnection.online) {
+      pushCategorizedAlert('REAL', {
+        category: 'esp32_offline',
+        severity: 'critical',
+        title: 'Mất kết nối mạch ESP32',
+        message: `Không nhận được dữ liệu mới từ ESP32. Cập nhật cuối: ${realConnection.lastUpdatedDisplay}.`,
+        dedupeUnresolvedSameTitle: true,
       });
+    } else if (prevOnlineStatusRef.current === null && hasLiveSensorData && !realConnection.online) {
+      pushCategorizedAlert('REAL', {
+        category: 'esp32_offline',
+        severity: 'warning',
+        title: 'ESP32 hiện đang OFFLINE',
+        message: `Dữ liệu cuối trên Firebase ghi nhận lúc ${realConnection.lastUpdatedDisplay}.`,
+        dedupeUnresolvedSameTitle: true,
+      });
+    }
+    prevOnlineStatusRef.current = realConnection.online;
+  }, [
+    dataMode,
+    hasLiveSensorData,
+    pushCategorizedAlert,
+    realConnection.lastUpdatedDisplay,
+    realConnection.online,
+  ]);
+
+  // Active mode views of environment, purifier, doses, alerts, histories
+  const activeEnvironment =
+    dataMode === 'SIMULATION'
+      ? simData.environment
+      : healthState?.environment ?? createSeedSmartHealthState().environment;
+
+  const activePurifier =
+    dataMode === 'SIMULATION'
+      ? simData.purifier
+      : healthState?.purifier ?? createSeedSmartHealthState().purifier;
+
+  const activeDoses =
+    dataMode === 'SIMULATION' ? simData.doses : healthState?.doses ?? [];
+
+  dosesRef.current = activeDoses;
+
+  const activeAlerts = dataMode === 'SIMULATION' ? simData.alerts : realAlerts;
+  const activeDispenseHistory =
+    dataMode === 'SIMULATION' ? simData.dispenseHistory : realDispenseHistory;
+  const activeActivityHistory =
+    dataMode === 'SIMULATION' ? simData.activityHistory : realActivityHistory;
+  const activeSensorHistory =
+    dataMode === 'SIMULATION' ? simData.sensorHistory : realSensorHistory;
+  const activeFanMode =
+    dataMode === 'SIMULATION' ? simData.fanMode : realFanMode;
+
+  const recordDispenseEvent = useCallback(
+    (
+      targetMode: DataMode,
+      dose: MedicationDose,
+      nextState: MedicationDispenseState,
+      detail: string
+    ) => {
+      const now = new Date();
+      const entry: DispenseHistoryEntry = {
+        id: `disp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        trayNumber: dose.trayNumber,
+        period: dose.period,
+        medicineName: dose.medicineName,
+        quantity: dose.quantity || '1 viên',
+        state: nextState,
+        detail,
+        timestamp: formatClockTime(now),
+        dateKey: formatDateKey(now),
+        mode: targetMode,
+        device_id:
+          targetMode === 'SIMULATION' ? 'sim-esp32-demo' : 'esp32-smart-health-01',
+        source: targetMode === 'SIMULATION' ? 'simulation' : 'web-portal',
+      };
+      if (targetMode === 'SIMULATION') {
+        setSimData((prev) => ({
+          ...prev,
+          dispenseHistory: [entry, ...prev.dispenseHistory].slice(0, 40),
+        }));
+      } else {
+        setRealDispenseHistory((prev) => [entry, ...prev].slice(0, 40));
+      }
+      appendActivityLog(targetMode, {
+        type: 'dispense',
+        summary: `Khay ${dose.trayNumber} (${dose.period}) · ${dose.medicineName}`,
+        details: detail,
+        severity: nextState === 'failed' ? 'critical' : 'info',
+        device_id: entry.device_id,
+        source: entry.source,
+      });
+    },
+    [appendActivityLog]
+  );
+
+  // Trigger tray alarm & push ("Đang phát" -> "Đã phát")
+  const handleTriggerAlarm = useCallback(
+    async (doseId: string) => {
+      if (!canPerformAdminAction(user?.role)) return;
+      const nowTime = formatClockTime(new Date());
+      const target = dosesRef.current.find((d) => d.id === doseId);
+      if (!target || target.taken) return;
+
+      if (dataMode === 'SIMULATION') {
+        setSimData((prev) => ({
+          ...prev,
+          doses: prev.doses.map((d) =>
+            d.id === doseId
+              ? {
+                  ...d,
+                  dispenseState: 'dispensed',
+                  dispensedAt: nowTime,
+                  alarmActive: true,
+                  failureReason: undefined,
+                }
+              : d
+          ),
+        }));
+        recordDispenseEvent(
+          'SIMULATION',
+          target,
+          'dispensed',
+          `Đã đẩy khay ${target.trayNumber} lúc ${nowTime} — bật đèn LED & loa chờ xác nhận uống.`
+        );
+        pushCategorizedAlert('SIMULATION', {
+          category: 'med_due',
+          severity: 'warning',
+          title: `Đến giờ uống thuốc Khay ${target.trayNumber} (${target.period})`,
+          message: `${target.medicineName} (${target.quantity || '1 viên'}) đã đẩy khay — chờ xác nhận đã uống.`,
+        });
+        return;
+      }
+
+      const nextLocal: MedicationDose[] = dosesRef.current.map((d) =>
+        d.id === doseId
+          ? {
+              ...d,
+              dispenseState: 'dispensed',
+              dispensedAt: nowTime,
+              alarmActive: true,
+              failureReason: undefined,
+            }
+          : d
+      );
       rtdbDosesRef.current = nextLocal;
       setHealthState((prev) => (prev ? { ...prev, doses: nextLocal } : prev));
-      void writePillBoxToRtdb(nextLocal).catch(() => undefined);
-      const next = await clearTrayIr({ trayNumber });
+      setSyncStatus({
+        status: 'syncing',
+        message: 'Đang đẩy lệnh xuống ESP32...',
+        updatedAt: nowTime,
+      });
+      await writePillBoxToRtdb(nextLocal)
+        .then(() =>
+          setSyncStatus({
+            status: 'synced',
+            message: 'Đã đồng bộ Firebase',
+            updatedAt: nowTime,
+          })
+        )
+        .catch(() =>
+          setSyncStatus({
+            status: 'error',
+            message: 'Lỗi ghi /pillBox',
+            updatedAt: nowTime,
+          })
+        );
+      const next = await triggerTrayAlarm(doseId);
       setHealthState({
         ...next,
         ...(rtdbSensorsRef.current ?? {}),
         doses: nextLocal,
       });
+      recordDispenseEvent(
+        'REAL',
+        target,
+        'dispensed',
+        `Đã đẩy khay ${target.trayNumber} lúc ${nowTime} — bật đèn LED & loa chờ xác nhận uống.`
+      );
+      pushCategorizedAlert('REAL', {
+        category: 'med_due',
+        severity: 'warning',
+        title: `Đến giờ uống thuốc Khay ${target.trayNumber} (${target.period})`,
+        message: `${target.medicineName} (${target.quantity || '1 viên'}) đã đẩy khay — chờ xác nhận đã uống.`,
+      });
     },
-    []
+    [dataMode, pushCategorizedAlert, recordDispenseEvent, user?.role]
   );
 
-  // Check real-time clock every 5s to auto-push due medication trays
+  // Mark Dispense Failed ("Phát thất bại")
+  const handleMarkDispenseFailed = useCallback(
+    async (doseId: string, reason = 'Kẹt cơ cấu khay hoặc không phát hiện thuốc') => {
+      if (!canPerformAdminAction(user?.role)) return;
+      const nowTime = formatClockTime(new Date());
+      const target = dosesRef.current.find((d) => d.id === doseId);
+      if (!target) return;
+
+      if (dataMode === 'SIMULATION') {
+        setSimData((prev) => ({
+          ...prev,
+          doses: prev.doses.map((d) =>
+            d.id === doseId
+              ? {
+                  ...d,
+                  dispenseState: 'failed',
+                  alarmActive: false,
+                  failureReason: reason,
+                }
+              : d
+          ),
+        }));
+        recordDispenseEvent('SIMULATION', target, 'failed', reason);
+        pushCategorizedAlert('SIMULATION', {
+          category: 'med_failed',
+          severity: 'critical',
+          title: `Cấp phát thuốc thất bại Khay ${target.trayNumber}`,
+          message: `${target.medicineName}: ${reason}`,
+        });
+        return;
+      }
+
+      const nextLocal: MedicationDose[] = dosesRef.current.map((d) =>
+        d.id === doseId
+          ? {
+              ...d,
+              dispenseState: 'failed',
+              alarmActive: false,
+              failureReason: reason,
+            }
+          : d
+      );
+      rtdbDosesRef.current = nextLocal;
+      setHealthState((prev) => (prev ? { ...prev, doses: nextLocal } : prev));
+      await writePillBoxToRtdb(nextLocal).catch(() => undefined);
+      recordDispenseEvent('REAL', target, 'failed', reason);
+      pushCategorizedAlert('REAL', {
+        category: 'med_failed',
+        severity: 'critical',
+        title: `Cấp phát thuốc thất bại Khay ${target.trayNumber}`,
+        message: `${target.medicineName}: ${reason}`,
+      });
+    },
+    [dataMode, pushCategorizedAlert, recordDispenseEvent, user?.role]
+  );
+
+  // Confirm Taken ("Đã xác nhận uống" via IR sensor or Caregiver confirmation)
+  const handleIrCleared = useCallback(
+    async (doseId: string) => {
+      stopSpeaking();
+      const nowTime = formatClockTime(new Date());
+      const target = dosesRef.current.find((d) => d.id === doseId);
+      if (!target) return;
+
+      if (dataMode === 'SIMULATION') {
+        setSimData((prev) => ({
+          ...prev,
+          doses: prev.doses.map((d) =>
+            d.id === doseId
+              ? {
+                  ...d,
+                  dispenseState: 'confirmed_taken',
+                  alarmActive: false,
+                  taken: true,
+                  takenAt: nowTime,
+                  irClearedAt: nowTime,
+                }
+              : d
+          ),
+        }));
+        recordDispenseEvent(
+          'SIMULATION',
+          target,
+          'confirmed_taken',
+          `Đã xác nhận uống thực tế lúc ${nowTime}.`
+        );
+        return;
+      }
+
+      const nextLocal: MedicationDose[] = dosesRef.current.map((d) =>
+        d.id === doseId
+          ? {
+              ...d,
+              dispenseState: 'confirmed_taken',
+              alarmActive: false,
+              taken: true,
+              takenAt: nowTime,
+              irClearedAt: nowTime,
+            }
+          : d
+      );
+      rtdbDosesRef.current = nextLocal;
+      setHealthState((prev) => (prev ? { ...prev, doses: nextLocal } : prev));
+      await writePillBoxToRtdb(nextLocal).catch(() => undefined);
+      const next = await clearTrayIr({ doseId });
+      setHealthState({
+        ...next,
+        ...(rtdbSensorsRef.current ?? {}),
+        doses: nextLocal,
+      });
+      recordDispenseEvent(
+        'REAL',
+        target,
+        'confirmed_taken',
+        `Đã xác nhận uống thực tế (IR/Chăm sóc) lúc ${nowTime}.`
+      );
+    },
+    [dataMode, recordDispenseEvent]
+  );
+
+  const handleIrClearedByTrayNumber = useCallback(
+    async (trayNumber: 1 | 2 | 3 | 4) => {
+      stopSpeaking();
+      const nowTime = formatClockTime(new Date());
+      const target = dosesRef.current.find(
+        (d) => d.trayNumber === trayNumber && (d.alarmActive || !d.taken)
+      );
+      if (!target) return;
+      await handleIrCleared(target.id);
+      if (dataMode === 'REAL') {
+        await clearTrayIr({ trayNumber }).catch(() => undefined);
+      }
+      void nowTime;
+    },
+    [dataMode, handleIrCleared]
+  );
+
+  // Check real-time clock every 5s to auto-push due medication trays (when Admin or Simulation)
   useEffect(() => {
     const timer = window.setInterval(() => {
       const nowHHMM = formatClockTime(new Date());
       const dueList = findDueTrayAlarms(dosesRef.current, nowHHMM);
       for (const due of dueList) {
-        void handleTriggerAlarm(due.id);
+        if (canPerformAdminAction(user?.role)) {
+          void handleTriggerAlarm(due.id);
+        } else {
+          pushCategorizedAlert(dataMode, {
+            category: 'med_due',
+            severity: 'warning',
+            title: `Đến giờ uống thuốc Khay ${due.trayNumber} (${due.period})`,
+            message: `${due.medicineName} (${due.quantity || '1 viên'}) — lịch ${due.time}.`,
+            dedupeUnresolvedSameTitle: true,
+          });
+        }
       }
     }, 5000);
     return () => window.clearInterval(timer);
-  }, [handleTriggerAlarm]);
+  }, [dataMode, handleTriggerAlarm, pushCategorizedAlert, user?.role]);
 
-  // Continuous LED + Audio loop ("Đã đến giờ uống thuốc") until IR obstacle sensor clears alarm
-  const activeAlarms = healthState?.doses.filter((d) => d.alarmActive) ?? [];
+  // Continuous LED + Audio loop until IR obstacle sensor clears alarm
+  const activeAlarms = activeDoses.filter((d) => d.alarmActive);
   const activeAlarmKey = activeAlarms.map((d) => d.id).join(',');
 
   useEffect(() => {
-    if (!activeAlarmKey) {
-      return;
-    }
+    if (!activeAlarmKey) return;
     const triggerVoice = () => {
       const currentActive = dosesRef.current.filter((d) => d.alarmActive);
       if (currentActive.length === 0) return;
@@ -413,63 +936,435 @@ export default function App() {
     user: AuthUser;
     state: SmartHealthState;
   }) => {
-    window.localStorage.setItem(AUTH_TOKEN_KEY, payload.token);
     setAuthToken(payload.token);
     setUser(payload.user);
-    setHealthState(payload.state);
+    setHealthState(mergeWithLiveRtdb(payload.state));
     setAuthModalOpen(false);
   };
 
   const handleLogout = async () => {
     stopSpeaking();
     await logoutSession(authToken).catch(() => undefined);
-    window.localStorage.removeItem(AUTH_TOKEN_KEY);
     setAuthToken(null);
     setUser(null);
   };
 
   const handleTakeDose = async (doseId: string) => {
     const nowTime = formatClockTime(new Date());
-    const nextLocal = dosesRef.current.map((d) =>
+    const target = dosesRef.current.find((d) => d.id === doseId);
+    if (!target) return;
+
+    if (dataMode === 'SIMULATION') {
+      setSimData((prev) => ({
+        ...prev,
+        doses: prev.doses.map((d) =>
+          d.id === doseId
+            ? {
+                ...d,
+                dispenseState: 'confirmed_taken',
+                taken: true,
+                takenAt: nowTime,
+                alarmActive: false,
+              }
+            : d
+        ),
+      }));
+      recordDispenseEvent(
+        'SIMULATION',
+        target,
+        'confirmed_taken',
+        `Người chăm sóc xác nhận đã uống thuốc lúc ${nowTime}.`
+      );
+      return;
+    }
+
+    const nextLocal: MedicationDose[] = dosesRef.current.map((d) =>
       d.id === doseId
-        ? { ...d, taken: true, takenAt: nowTime, alarmActive: false }
+        ? {
+            ...d,
+            dispenseState: 'confirmed_taken',
+            taken: true,
+            takenAt: nowTime,
+            alarmActive: false,
+          }
         : d
     );
     rtdbDosesRef.current = nextLocal;
     setHealthState((prev) => (prev ? { ...prev, doses: nextLocal } : prev));
-    void writePillBoxToRtdb(nextLocal).catch(() => undefined);
-
+    await writePillBoxToRtdb(nextLocal).catch(() => undefined);
     const data = await openTrayDose(doseId);
     setHealthState({
       ...data.state,
       ...(rtdbSensorsRef.current ?? {}),
       doses: nextLocal,
     });
+    recordDispenseEvent(
+      'REAL',
+      target,
+      'confirmed_taken',
+      `Đã xác nhận uống thực tế lúc ${nowTime}.`
+    );
     if (data.dose) {
       speakVietnamese(
-        `Đã mở khay số ${data.dose.trayNumber || ''} và ghi nhận uống ${data.dose.medicineName || 'thuốc'}.`
+        `Đã xác nhận uống khay số ${data.dose.trayNumber || ''}: ${data.dose.medicineName || 'thuốc'}.`
       );
     }
   };
 
   const handleResetDoses = async () => {
+    if (!canPerformAdminAction(user?.role)) return;
     stopSpeaking();
-    const nextLocal = dosesRef.current.map((d) => ({
+    if (dataMode === 'SIMULATION') {
+      setSimData((prev) => ({
+        ...prev,
+        doses: prev.doses.map((d) => ({
+          ...d,
+          dispenseState: 'waiting',
+          taken: false,
+          takenAt: undefined,
+          dispensedAt: undefined,
+          failureReason: undefined,
+          alarmActive: false,
+          irClearedAt: undefined,
+        })),
+      }));
+      return;
+    }
+
+    const nextLocal: MedicationDose[] = dosesRef.current.map((d) => ({
       ...d,
+      dispenseState: 'waiting',
       taken: false,
       takenAt: undefined,
+      dispensedAt: undefined,
+      failureReason: undefined,
       alarmActive: false,
       irClearedAt: undefined,
     }));
     rtdbDosesRef.current = nextLocal;
     setHealthState((prev) => (prev ? { ...prev, doses: nextLocal } : prev));
-    void writePillBoxToRtdb(nextLocal).catch(() => undefined);
-
+    await writePillBoxToRtdb(nextLocal).catch(() => undefined);
     const next = await resetAllTrays();
     setHealthState({
       ...next,
       ...(rtdbSensorsRef.current ?? {}),
       doses: nextLocal,
+    });
+  };
+
+  const handleSaveDoses = async (doses: MedicationDose[]) => {
+    if (!canPerformAdminAction(user?.role)) return;
+    if (dataMode === 'SIMULATION') {
+      setSimData((prev) => ({ ...prev, doses }));
+      appendActivityLog('SIMULATION', {
+        type: 'dispense',
+        summary: 'Cập nhật lịch 4 khay thuốc (SIMULATION)',
+        details: `Đã lưu ${doses.length} lịch uống thuốc mô phỏng.`,
+      });
+      return;
+    }
+
+    rtdbDosesRef.current = doses;
+    setHealthState((prev) => (prev ? { ...prev, doses } : prev));
+    setSyncStatus({
+      status: 'syncing',
+      message: 'Đang đồng bộ /pillBox...',
+      updatedAt: formatClockTime(new Date()),
+    });
+    await writePillBoxToRtdb(doses)
+      .then(() =>
+        setSyncStatus({
+          status: 'synced',
+          message: 'Đã đồng bộ Firebase',
+          updatedAt: formatClockTime(new Date()),
+        })
+      )
+      .catch((err) => {
+        setRtdbError(
+          `Không ghi được lịch 4 khay lên Firebase (/pillBox): ${err instanceof Error ? err.message : String(err)}`
+        );
+        setSyncStatus({
+          status: 'error',
+          message: 'Lỗi đồng bộ /pillBox',
+          updatedAt: formatClockTime(new Date()),
+        });
+      });
+    const next = await saveHealthSettings({ doses });
+    setHealthState(mergeWithLiveRtdb(next));
+    appendActivityLog('REAL', {
+      type: 'dispense',
+      summary: 'Đồng bộ lịch 4 khay thuốc xuống ESP32',
+      details: `Admin đã cập nhật ${doses.length} lịch qua Firebase (/pillBox).`,
+      syncToRtdb: true,
+    });
+  };
+
+  const handleChangeFanControl = async (
+    nextMode: FanMode,
+    nextLevel?: PurifierLevel
+  ) => {
+    if (!canPerformAdminAction(user?.role)) return;
+
+    const currentEnv = activeEnvironment;
+    const computedAuto = computeAutoPurifierState(
+      currentEnv.aqi,
+      currentEnv.temperature,
+      currentEnv.humidity
+    );
+    const resolvedLevel: PurifierLevel =
+      nextMode === 'auto' ? computedAuto.level : nextLevel ?? activePurifier.level;
+    const labelMap: Record<PurifierLevel, string> = {
+      0: `Đang tắt · Chế độ ${nextMode === 'manual' ? 'Thủ công' : 'Tiết kiệm điện'}`,
+      1: `Mức 1 · Công suất nhẹ (${nextMode === 'manual' ? 'Thủ công' : 'Tự động'})`,
+      2: `Mức 2 · Công suất trung bình (${nextMode === 'manual' ? 'Thủ công' : 'Tự động'})`,
+      3: `Mức 3 · Công suất tối đa (${nextMode === 'manual' ? 'Thủ công' : 'Tự động'})`,
+    };
+    const nextPurifier: SmartHealthState['purifier'] = {
+      on: resolvedLevel > 0,
+      autoMode: nextMode === 'auto',
+      fanMode: nextMode,
+      level: resolvedLevel,
+      levelLabel: labelMap[resolvedLevel],
+      reason: `Admin chuyển chế độ quạt sang ${nextMode === 'manual' ? 'Thủ công' : 'Tự động'} (Mức ${resolvedLevel}).`,
+      powerSavingNote:
+        resolvedLevel === 0 ? 'Quạt đang tắt.' : `Đang chạy Mức ${resolvedLevel}/3.`,
+    };
+
+    if (dataMode === 'SIMULATION') {
+      setSimData((prev) => ({
+        ...prev,
+        fanMode: nextMode,
+        fanLevel: resolvedLevel,
+        purifier: nextPurifier,
+        environment: {
+          ...prev.environment,
+          fanMode: nextMode,
+          fanLevel: resolvedLevel,
+          fanSpeed:
+            resolvedLevel === 0
+              ? 0
+              : resolvedLevel === 1
+                ? 35
+                : resolvedLevel === 2
+                  ? 65
+                  : 100,
+        },
+      }));
+      appendActivityLog('SIMULATION', {
+        type: 'fan',
+        summary: `Đổi quạt sang ${nextMode === 'manual' ? 'Thủ công' : 'Tự động'} · Mức ${resolvedLevel}`,
+        details: 'Thực hiện bởi Quản trị viên trong chế độ SIMULATION.',
+      });
+      return;
+    }
+
+    setRealFanMode(nextMode);
+    setSyncStatus({
+      status: 'syncing',
+      message: 'Đang gửi lệnh quạt...',
+      updatedAt: formatClockTime(new Date()),
+    });
+    await writeFanCommandToRtdb({
+      device_id: currentEnv.device_id,
+      fanMode: nextMode,
+      fanLevel: resolvedLevel,
+      updatedBy: user?.fullName || 'admin',
+    })
+      .then(() =>
+        setSyncStatus({
+          status: 'synced',
+          message: 'Đã gửi lệnh quạt',
+          updatedAt: formatClockTime(new Date()),
+        })
+      )
+      .catch(() =>
+        setSyncStatus({
+          status: 'error',
+          message: 'Lỗi gửi lệnh quạt',
+          updatedAt: formatClockTime(new Date()),
+        })
+      );
+
+    setHealthState((prev) =>
+      prev
+        ? {
+            ...prev,
+            purifier: nextPurifier,
+            environment: {
+              ...prev.environment,
+              fanMode: nextMode,
+              fanLevel: resolvedLevel,
+            },
+          }
+        : prev
+    );
+    appendActivityLog('REAL', {
+      type: 'fan',
+      summary: `Admin đổi quạt: ${nextMode === 'manual' ? 'Thủ công' : 'Tự động'} · Mức ${resolvedLevel}`,
+      details: `Gửi xuống Firebase /commands/fan cho thiết bị ${currentEnv.device_id || 'esp32-smart-health-01'}.`,
+      syncToRtdb: true,
+    });
+  };
+
+  // Isolated SIMULATION air update (never overwrites REAL Firebase unless explicitly calling USB/real API in REAL mode)
+  const handleSimulateAirOnly = async (packet: {
+    aqi: number;
+    mq135Adc: number;
+    mq135Ppm: number;
+    temperature: number;
+    humidity: number;
+    fanLevel: PurifierLevel;
+    sensorError?: string | null;
+  }) => {
+    if (dataMode !== 'SIMULATION') return;
+    const now = new Date();
+    const clock = formatClockTime(now);
+    const purifier =
+      simData.fanMode === 'manual'
+        ? simData.purifier
+        : {
+            ...computeAutoPurifierState(
+              packet.aqi,
+              packet.temperature,
+              packet.humidity
+            ),
+            fanMode: 'auto' as FanMode,
+          };
+    const nextEnv: EnvironmentReading = {
+      device_id: 'sim-esp32-demo',
+      timestamp: now.toISOString(),
+      receivedAtMs: now.getTime(),
+      aqi: packet.aqi,
+      mq135Adc: packet.mq135Adc,
+      mq135Ppm: packet.mq135Ppm,
+      hasDustSensor: false,
+      temperature: packet.temperature,
+      humidity: packet.humidity,
+      fanLevel: purifier.level,
+      fanMode: simData.fanMode,
+      fanSpeed:
+        purifier.level === 0
+          ? 0
+          : purifier.level === 1
+            ? 35
+            : purifier.level === 2
+              ? 65
+              : 100,
+      sensorError: packet.sensorError ?? null,
+      extraSensors: [],
+      source: 'simulation',
+      updatedAt: clock,
+    };
+    const nextPt: EnvironmentHistoryPoint = {
+      id: `sim-pt-${Date.now()}`,
+      timestamp: now.toISOString(),
+      timeLabel: clock,
+      temperature: packet.temperature,
+      humidity: packet.humidity,
+      mq135Adc: packet.mq135Adc,
+      aqi: packet.aqi,
+      fanLevel: purifier.level,
+      mode: 'SIMULATION',
+      device_id: 'sim-esp32-demo',
+      source: 'simulation',
+    };
+
+    setSimData((prev) => ({
+      ...prev,
+      environment: nextEnv,
+      purifier,
+      sensorHistory: [...prev.sensorHistory, nextPt].slice(-24),
+    }));
+
+    appendActivityLog('SIMULATION', {
+      type: 'environment',
+      summary: `Mô phỏng DHT22 ${packet.temperature}°C / ${packet.humidity}% · MQ-135 ${packet.mq135Adc} ADC`,
+      details: `Quạt: ${purifier.levelLabel}`,
+    });
+
+    if (packet.sensorError) {
+      pushCategorizedAlert('SIMULATION', {
+        category: 'sensor_error',
+        severity: 'critical',
+        title: 'Lỗi cảm biến (Mô phỏng)',
+        message: packet.sensorError,
+      });
+    } else if (packet.aqi > 150 || packet.mq135Adc > 2450) {
+      pushCategorizedAlert('SIMULATION', {
+        category: 'env_abnormal',
+        severity: 'warning',
+        title: 'Môi trường ô nhiễm cao (Mô phỏng)',
+        message: `MQ-135 mô phỏng đạt ${packet.mq135Adc} ADC (${packet.aqi} AQI) — quạt chuyển Mức ${purifier.level}.`,
+      });
+    }
+  };
+
+  const handleUpdateAlertStatus = (id: string, status: AlertStatus) => {
+    const resolvedAt = status === 'resolved' ? formatClockTime(new Date()) : undefined;
+    if (dataMode === 'SIMULATION') {
+      setSimData((prev) => ({
+        ...prev,
+        alerts: prev.alerts.map((a) =>
+          a.id === id ? { ...a, status, ...(resolvedAt ? { resolvedAt } : {}) } : a
+        ),
+      }));
+      return;
+    }
+
+    const target = realAlerts.find((a) => a.id === id);
+    setRealAlerts((prev) =>
+      prev.map((a) =>
+        a.id === id ? { ...a, status, ...(resolvedAt ? { resolvedAt } : {}) } : a
+      )
+    );
+    if (target?.category === 'manual_sos') {
+      void updateHardwareAlertStatusOnRtdb(status).catch(() => undefined);
+    }
+  };
+
+  const handleTriggerTestAlert = (category: AlertCategory) => {
+    if (dataMode !== 'SIMULATION') return;
+    const samples: Record<
+      AlertCategory,
+      { severity: 'info' | 'warning' | 'critical'; title: string; message: string }
+    > = {
+      med_due: {
+        severity: 'warning',
+        title: 'Đến giờ uống thuốc Khay 3 (Chiều)',
+        message: '[MÔ PHỎNG] Đến giờ 17:30 — chờ đẩy khay & xác nhận uống.',
+      },
+      med_failed: {
+        severity: 'critical',
+        title: 'Cấp phát thuốc thất bại Khay 2',
+        message: '[MÔ PHỎNG] Servo kẹt hoặc cảm biến không thấy thuốc rơi.',
+      },
+      env_abnormal: {
+        severity: 'warning',
+        title: 'Nhiệt độ / MQ-135 bất thường',
+        message: '[MÔ PHỎNG] Nhiệt độ 34.5°C, MQ-135 đạt 2680 ADC.',
+      },
+      esp32_offline: {
+        severity: 'critical',
+        title: 'ESP32 mất kết nối quá 45 giây',
+        message: '[MÔ PHỎNG] Mô phỏng cảnh báo mất kết nối phần cứng.',
+      },
+      sensor_error: {
+        severity: 'critical',
+        title: 'Lỗi đọc cảm biến DHT22',
+        message: '[MÔ PHỎNG] DHT22 trả về NaN — kiểm tra dây tín hiệu GPIO 4.',
+      },
+      manual_sos: {
+        severity: 'critical',
+        title: 'Kích hoạt SOS thủ công',
+        message: '[MÔ PHỎNG] Người cao tuổi bấm nút SOS khẩn cấp.',
+      },
+    };
+    const s = samples[category];
+    pushCategorizedAlert('SIMULATION', {
+      category,
+      severity: s.severity,
+      title: s.title,
+      message: s.message,
     });
   };
 
@@ -521,15 +1416,13 @@ export default function App() {
     medicalRecord?: MedicalRecordProfile;
   }) => {
     if (payload.doses) {
-      rtdbDosesRef.current = payload.doses;
-      setHealthState((prev) =>
-        prev ? { ...prev, doses: payload.doses! } : prev
-      );
-      await writePillBoxToRtdb(payload.doses).catch((err) => {
-        setRtdbError(
-          `Không ghi được lịch 4 khay lên Firebase (/pillBox): ${err instanceof Error ? err.message : String(err)}`
-        );
-      });
+      await handleSaveDoses(payload.doses);
+      const rest = { ...payload };
+      delete rest.doses;
+      if (Object.keys(rest).length === 0) return;
+      const next = await saveHealthSettings(rest);
+      setHealthState(mergeWithLiveRtdb(next));
+      return;
     }
     const next = await saveHealthSettings(payload);
     setHealthState(mergeWithLiveRtdb(next));
@@ -551,21 +1444,46 @@ export default function App() {
   };
 
   const handleSendEsp32Packet = async (packet: {
-    pm25?: number;
     mq135Aqi: number;
+    mq135Adc?: number;
     mq135Ppm: number;
     temperature: number;
     humidity: number;
     fanSpeed?: number;
     source?: 'esp32-http' | 'esp32-serial' | 'firebase-rtdb';
   }) => {
-    const pm25 = packet.pm25 ?? Number((packet.mq135Aqi * 0.42).toFixed(1));
+    if (dataMode === 'SIMULATION') {
+      const adc =
+        packet.mq135Adc ??
+        Math.min(4095, Math.round((packet.mq135Aqi / 220) * 3200 + 300));
+      const lv: PurifierLevel =
+        packet.mq135Aqi > 150
+          ? 3
+          : packet.mq135Aqi > 100
+            ? 2
+            : packet.mq135Aqi > 50
+              ? 1
+              : 0;
+      await handleSimulateAirOnly({
+        aqi: packet.mq135Aqi,
+        mq135Adc: adc,
+        mq135Ppm: packet.mq135Ppm,
+        temperature: packet.temperature,
+        humidity: packet.humidity,
+        fanLevel: lv,
+      });
+      return;
+    }
+
     await writeSensorsToRtdb({
-      pm25,
       aqi: packet.mq135Aqi,
+      mq135Adc: packet.mq135Adc,
+      mq135Ppm: packet.mq135Ppm,
       temperature: packet.temperature,
       humidity: packet.humidity,
       fanSpeed: packet.fanSpeed,
+      hasDustSensor: false,
+      source: packet.source || 'esp32-http',
     }).catch((err) => {
       setRtdbError(
         `Không ghi được cảm biến lên Firebase (/sensors): ${err instanceof Error ? err.message : String(err)}`
@@ -590,20 +1508,33 @@ export default function App() {
     setSosOpen(false);
     setHardwareAlert((prev) => ({ ...prev, isAlert: false }));
     prevHardwareAlertRef.current = false;
-    void clearHardwareAlertOnRtdb().catch(() => undefined);
+    if (dataMode === 'REAL') {
+      void clearHardwareAlertOnRtdb().catch(() => undefined);
+    }
     const data = await postSosEvent({ status: 'cancelled' });
     setHealthState(mergeWithLiveRtdb(data.state));
   };
 
   const handleSosDispatch = useCallback(
     async (opts?: { contactName?: string; sentCount?: number }) => {
-      void writeHardwareAlertToRtdb({
-        isAlert: true,
-        message: opts?.contactName
-          ? `Kích hoạt SOS khẩn cấp tới ${opts.contactName}`
-          : 'Người cao tuổi kích hoạt SOS khẩn cấp trên ứng dụng web!',
-        source: 'web-sos',
-      }).catch(() => undefined);
+      const msg = opts?.contactName
+        ? `Kích hoạt SOS khẩn cấp tới ${opts.contactName}`
+        : 'Người cao tuổi kích hoạt SOS khẩn cấp trên ứng dụng web!';
+      if (dataMode === 'REAL') {
+        void writeHardwareAlertToRtdb({
+          isAlert: true,
+          message: msg,
+          category: 'manual_sos',
+          severity: 'critical',
+          source: 'web-sos',
+        }).catch(() => undefined);
+      }
+      pushCategorizedAlert(dataMode, {
+        category: 'manual_sos',
+        severity: 'critical',
+        title: 'SOS Thủ công đã kích hoạt',
+        message: msg,
+      });
       const data = await postSosEvent({
         status: 'dispatched',
         contactName: opts?.contactName,
@@ -614,13 +1545,12 @@ export default function App() {
         triggerBrowserWebNotification(data.alert);
       }
     },
-    [mergeWithLiveRtdb]
+    [dataMode, mergeWithLiveRtdb, pushCategorizedAlert]
   );
 
   const primaryContact = healthState?.sosContacts[0];
-  const pendingCount = healthState
-    ? healthState.doses.filter((d) => !d.taken).length
-    : 0;
+  const pendingCount = activeDoses.filter((d) => !d.taken).length;
+  const newAlertCount = activeAlerts.filter((a) => a.status === 'new').length;
 
   const unackedAlert =
     healthState?.familyAlerts?.find((a) => !a.acknowledged) ?? null;
@@ -640,6 +1570,15 @@ export default function App() {
         primaryContact={primaryContact}
         darkMode={darkMode}
         onToggleDarkMode={() => setDarkMode((prev) => !prev)}
+        dataMode={dataMode}
+        onChangeDataMode={(mode) => {
+          stopSpeaking();
+          setDataMode(mode);
+        }}
+        esp32StatusLabel={activeConnection.statusLabel}
+        esp32LastUpdatedDisplay={activeConnection.lastUpdatedDisplay}
+        syncStatus={syncStatus}
+        newAlertCount={newAlertCount}
         onOpenAuth={() => setAuthModalOpen(true)}
         onLogout={() => void handleLogout()}
         onOpenSos={() => {
@@ -649,7 +1588,7 @@ export default function App() {
       />
 
       {/* Real-time Hardware SOS Alert Banner from Firebase RTDB /alerts */}
-      {hardwareAlert.isAlert && (
+      {dataMode === 'REAL' && hardwareAlert.isAlert && (
         <div
           role="alert"
           aria-live="assertive"
@@ -756,11 +1695,7 @@ export default function App() {
               />
               <Volume2 className="w-5 h-5 text-[#D97706] shrink-0" aria-hidden="true" />
               <span>
-                Đèn LED sáng &amp; Đang phát &ldquo;Đã đến giờ uống thuốc&rdquo; (Khay{' '}
-                {activeAlarms[0].trayNumber}: {activeAlarms[0].medicineName})
-                {activeAlarms[0].preMealNote
-                  ? ` · Lưu ý: ${activeAlarms[0].preMealNote}`
-                  : ''}
+                [{dataMode}] Khay {activeAlarms[0].trayNumber} đã đẩy ra ({activeAlarms[0].medicineName}) — chờ cảm biến hồng ngoại / người chăm sóc xác nhận đã uống
               </span>
             </div>
 
@@ -780,7 +1715,7 @@ export default function App() {
                 className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-[#16A34A] hover:bg-[#15803D] text-white font-extrabold text-[0.86rem] flex items-center gap-1.5"
               >
                 <Radio className="w-4 h-4 shrink-0" aria-hidden="true" />
-                <span>Cảm biến hồng ngoại: Đã lấy thuốc</span>
+                <span>Xác nhận đã uống thuốc</span>
               </button>
             </div>
           </div>
@@ -807,36 +1742,79 @@ export default function App() {
             <WebHeroSection
               darkMode={darkMode}
               pendingCount={pendingCount}
+              dataMode={dataMode}
+              isEsp32Online={activeConnection.online}
+              esp32StatusLabel={activeConnection.statusLabel}
+              esp32LastUpdatedDisplay={activeConnection.lastUpdatedDisplay}
+              esp32Reason={activeConnection.reason}
+              environment={activeEnvironment}
+              purifier={activePurifier}
+              doses={activeDoses}
+              alerts={activeAlerts}
               onSelectView={handleSelectView}
             />
           )}
 
           {activeView === 'sensors' && (
             <WebSensorsAndAutoPurifierSection
-              state={healthState}
+              state={{
+                ...healthState,
+                environment: activeEnvironment,
+                purifier: activePurifier,
+              }}
               darkMode={darkMode}
-              hasLiveSensorData={hasLiveSensorData}
-              rtdbError={rtdbError}
-              onSimulateAir={(packet) =>
-                handleSendEsp32Packet({
-                  ...packet,
-                  mq135Aqi: packet.aqi,
-                  source: 'firebase-rtdb',
-                })
-              }
+              dataMode={dataMode}
+              isEsp32Online={activeConnection.online}
+              esp32StatusLabel={activeConnection.statusLabel}
+              esp32LastUpdatedDisplay={activeConnection.lastUpdatedDisplay}
+              esp32Reason={activeConnection.reason}
+              sensorHistory={activeSensorHistory}
+              fanMode={activeFanMode}
+              userRole={user?.role}
+              rtdbError={dataMode === 'REAL' ? rtdbError : null}
+              onChangeFanControl={handleChangeFanControl}
+              onSimulateAir={handleSimulateAirOnly}
+              onOpenAuth={() => setAuthModalOpen(true)}
             />
           )}
 
           {activeView === 'trays' && (
             <WebMedicationFourTraysSection
-              state={healthState}
+              state={{
+                ...healthState,
+                doses: activeDoses,
+              }}
               darkMode={darkMode}
+              dataMode={dataMode}
+              userRole={user?.role}
+              dispenseHistory={activeDispenseHistory}
               onTakeDose={handleTakeDose}
               onTriggerAlarm={handleTriggerAlarm}
+              onMarkDispenseFailed={handleMarkDispenseFailed}
               onIrCleared={handleIrCleared}
-              onSaveDoses={(doses) => handleSaveSettings({ doses })}
+              onSaveDoses={handleSaveDoses}
               onResetDoses={handleResetDoses}
               onOpenSettings={() => handleSelectView('settings')}
+              onOpenAuth={() => setAuthModalOpen(true)}
+            />
+          )}
+
+          {activeView === 'alerts' && (
+            <WebAlertCenterSection
+              darkMode={darkMode}
+              dataMode={dataMode}
+              alerts={activeAlerts}
+              userRole={user?.role}
+              onUpdateAlertStatus={handleUpdateAlertStatus}
+              onTriggerTestAlert={handleTriggerTestAlert}
+            />
+          )}
+
+          {activeView === 'history' && (
+            <WebActivityHistorySection
+              darkMode={darkMode}
+              dataMode={dataMode}
+              entries={activeActivityHistory}
             />
           )}
 
@@ -861,7 +1839,16 @@ export default function App() {
             />
           )}
 
-          {activeView === 'doctor-ai' && <WebDoctorAiSection darkMode={darkMode} />}
+          {activeView === 'doctor-ai' && (
+            <WebDoctorAiSection
+              darkMode={darkMode}
+              dataMode={dataMode}
+              isEsp32Online={activeConnection.online}
+              environment={activeEnvironment}
+              purifier={activePurifier}
+              doses={activeDoses}
+            />
+          )}
 
           {activeView === 'docs' && (
             <WebMedicalDocsSection
@@ -876,6 +1863,8 @@ export default function App() {
             <WebSettingsSection
               state={healthState}
               darkMode={darkMode}
+              dataMode={dataMode}
+              userRole={user?.role}
               onToggleDarkMode={() => setDarkMode((prev) => !prev)}
               fontSize={fontSize}
               onChangeFontSize={setFontSize}
@@ -892,6 +1881,7 @@ export default function App() {
       {authModalOpen && (
         <WebAuthModal
           darkMode={darkMode}
+          authToken={authToken}
           onClose={() => setAuthModalOpen(false)}
           onAuthSuccess={handleAuthSuccess}
         />
@@ -900,7 +1890,9 @@ export default function App() {
       {sosOpen && healthState && (
         <SosOverlay
           contacts={healthState.sosContacts}
-          hardwareAlertMessage={hardwareAlert.isAlert ? hardwareAlert.message : null}
+          hardwareAlertMessage={
+            dataMode === 'REAL' && hardwareAlert.isAlert ? hardwareAlert.message : null
+          }
           onCancel={() => void handleSosCancel()}
           onDispatch={() => void handleSosDispatch()}
         />

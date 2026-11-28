@@ -1,8 +1,10 @@
 import {
   Activity,
   ArrowRight,
+  BellRing,
   BookOpen,
   ClipboardList,
+  FileText,
   HeartPulse,
   PhoneCall,
   Pill,
@@ -11,11 +13,28 @@ import {
 } from 'lucide-react';
 import { useState } from 'react';
 import heroSeniorCareImg from '../../assets/images/hero_senior_care_1794787691811.jpg';
-import type { AppView } from '../../types/health';
+import type {
+  AlertCenterItem,
+  AppView,
+  AutoPurifierStatus,
+  DataMode,
+  EnvironmentReading,
+  MedicationDose,
+} from '../../types/health';
+import { WebOverviewDashboard } from './WebOverviewDashboard';
 
 interface WebHeroSectionProps {
   darkMode: boolean;
   pendingCount: number;
+  dataMode: DataMode;
+  isEsp32Online: boolean;
+  esp32StatusLabel: 'ONLINE' | 'OFFLINE';
+  esp32LastUpdatedDisplay: string;
+  esp32Reason: string;
+  environment: EnvironmentReading;
+  purifier: AutoPurifierStatus;
+  doses: MedicationDose[];
+  alerts: AlertCenterItem[];
   onSelectView: (view: AppView) => void;
 }
 
@@ -27,20 +46,32 @@ const DIRECTORY_CARDS: Array<{
 }> = [
   {
     view: 'sensors',
-    title: 'Hệ thống đo sức khỏe',
+    title: 'Giám sát môi trường & Quạt',
     accent: 'text-[#0D9488] bg-[#F0FDFA]',
     icon: Activity,
   },
   {
     view: 'trays',
-    title: '4 Khay Thuốc',
+    title: 'Quản lý 4 Khay Thuốc',
     accent: 'text-[#0056B3] bg-[#EFF6FF]',
     icon: Pill,
   },
   {
+    view: 'alerts',
+    title: 'Trung Tâm Cảnh Báo',
+    accent: 'text-[#DC2626] bg-[#FEF2F2]',
+    icon: BellRing,
+  },
+  {
+    view: 'history',
+    title: 'Lịch Sử Hoạt Động & CSV',
+    accent: 'text-[#0F766E] bg-[#CCFBF1]/60',
+    icon: FileText,
+  },
+  {
     view: 'health-record',
     title: 'Hồ sơ sức khỏe & Cảm nhận',
-    accent: 'text-[#0F766E] bg-[#CCFBF1]/60',
+    accent: 'text-[#0D9488] bg-[#F0FDFA]',
     icon: ClipboardList,
   },
   {
@@ -51,19 +82,19 @@ const DIRECTORY_CARDS: Array<{
   },
   {
     view: 'doctor-ai',
-    title: 'Bác sĩ AI',
+    title: 'Trợ lý Bác sĩ AI',
     accent: 'text-[#0284C7] bg-[#E0F2FE]',
     icon: Stethoscope,
   },
   {
     view: 'docs',
-    title: 'Tài liệu y tế',
+    title: 'Tài liệu y tế chính thống',
     accent: 'text-[#B45309] bg-[#FFFBEB]',
     icon: BookOpen,
   },
   {
     view: 'settings',
-    title: 'Cài đặt',
+    title: 'Cài đặt & ESP32',
     accent: 'text-[#334155] bg-slate-100',
     icon: Settings,
   },
@@ -72,13 +103,22 @@ const DIRECTORY_CARDS: Array<{
 export function WebHeroSection({
   darkMode,
   pendingCount,
+  dataMode,
+  isEsp32Online,
+  esp32StatusLabel,
+  esp32LastUpdatedDisplay,
+  esp32Reason,
+  environment,
+  purifier,
+  doses,
+  alerts,
   onSelectView,
 }: WebHeroSectionProps) {
   const [imgFailed, setImgFailed] = useState(false);
 
   return (
     <div className="flex flex-col">
-      {/* Clean Hero Banner matching reference screenshot */}
+      {/* Clean Hero Banner */}
       <section
         aria-label="Trang chủ SMART HEALTHCARE"
         className={`relative overflow-hidden border-b transition-colors ${
@@ -93,13 +133,13 @@ export function WebHeroSection({
           style={{ clipPath: 'polygon(14% 0, 100% 0, 100% 100%, 0% 100%)' }}
         />
 
-        <div className="relative max-w-7xl mx-auto px-4 sm:px-6 py-10 lg:py-14">
+        <div className="relative max-w-7xl mx-auto px-4 sm:px-6 py-10 lg:py-12">
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-center">
             <div className="lg:col-span-6 flex flex-col gap-5">
               <h1
                 className="font-extrabold leading-[1.15] tracking-tight"
                 style={{
-                  fontSize: 'clamp(1.9rem, 3.4vw, 3rem)',
+                  fontSize: 'clamp(1.9rem, 3.3vw, 2.9rem)',
                   textWrap: 'balance',
                 }}
               >
@@ -111,9 +151,8 @@ export function WebHeroSection({
                   darkMode ? 'text-slate-300' : 'text-[#334155]'
                 }`}
               >
-                Không gian chăm sóc sức khỏe chủ động dành cho người cao tuổi và gia đình.
-                Chọn từng mục chức năng bên dưới hoặc trên thanh menu để theo dõi, thiết lập
-                lịch uống thuốc và tra cứu hỗ trợ khi cần thiết.
+                Theo dõi môi trường phòng (DHT22 &amp; MQ-135), quản lý 4 khay thuốc tự
+                động, trung tâm cảnh báo và xuất lịch sử chăm sóc rõ ràng cho gia đình.
               </p>
 
               <div className="flex flex-wrap items-center gap-3 pt-1">
@@ -126,21 +165,21 @@ export function WebHeroSection({
                   <span className="tabular-nums">
                     {pendingCount > 0
                       ? `Xem 4 khay thuốc (Còn ${pendingCount} cữ)`
-                      : 'Đã uống đủ thuốc hôm nay'}
+                      : 'Đã xác nhận đủ thuốc hôm nay'}
                   </span>
                 </button>
 
                 <button
                   type="button"
-                  onClick={() => onSelectView('health-record')}
+                  onClick={() => onSelectView('alerts')}
                   className={`min-h-[52px] px-5 py-3 rounded-2xl font-bold text-[1rem] border-2 flex items-center gap-2 transition-all whitespace-nowrap ${
                     darkMode
                       ? 'bg-slate-800 border-[#2DD4BF] text-[#2DD4BF] hover:bg-slate-700'
                       : 'bg-white border-[#0D9488] text-[#0F766E] hover:bg-[#F0FDFA]'
                   }`}
                 >
-                  <ClipboardList className="w-5 h-5 shrink-0" aria-hidden="true" />
-                  <span>Mở Hồ sơ sức khỏe</span>
+                  <BellRing className="w-5 h-5 shrink-0" aria-hidden="true" />
+                  <span>Trung tâm Cảnh báo</span>
                 </button>
               </div>
             </div>
@@ -168,6 +207,21 @@ export function WebHeroSection({
         </div>
       </section>
 
+      {/* 9-Metric Overview Dashboard on Homepage */}
+      <WebOverviewDashboard
+        darkMode={darkMode}
+        dataMode={dataMode}
+        isEsp32Online={isEsp32Online}
+        esp32StatusLabel={esp32StatusLabel}
+        esp32LastUpdatedDisplay={esp32LastUpdatedDisplay}
+        esp32Reason={esp32Reason}
+        environment={environment}
+        purifier={purifier}
+        doses={doses}
+        alerts={alerts}
+        onSelectView={onSelectView}
+      />
+
       {/* Clean Directory of Section Names (Click to enter each section) */}
       <section
         aria-label="Danh mục các chức năng trong hệ thống"
@@ -179,7 +233,7 @@ export function WebHeroSection({
           </h2>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
           {DIRECTORY_CARDS.map((card) => {
             const Icon = card.icon;
             return (

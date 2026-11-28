@@ -1,7 +1,10 @@
 import type {
   AuthUser,
+  AutoPurifierStatus,
   CustomMedicalDoc,
+  DataMode,
   EmergencyMedicalCard,
+  EnvironmentReading,
   Esp32PendingCommand,
   FamilyHealthAlert,
   FeelingMood,
@@ -340,6 +343,24 @@ export async function loginAccount(payload: {
   };
 }
 
+export async function fetchAdminStatus(): Promise<{
+  hasAdmin: boolean;
+  passcodeConfigured: boolean;
+}> {
+  const res = await callBackendJson<{
+    hasAdmin: boolean;
+    passcodeConfigured: boolean;
+  }>('/api/auth/admin-status');
+  if (res.kind === 'api' && res.ok) {
+    return res.data;
+  }
+  const accounts = readLocalAccounts();
+  return {
+    hasAdmin: accounts.some((a) => a.role === 'admin'),
+    passcodeConfigured: false,
+  };
+}
+
 export async function registerAccount(payload: {
   fullName: string;
   phone: string;
@@ -347,7 +368,15 @@ export async function registerAccount(payload: {
   password: string;
   pin: string;
   role: UserRole;
+  adminPasscode?: string;
+  authToken?: string | null;
 }): Promise<{ token: string; user: AuthUser; state: SmartHealthState }> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (payload.authToken) {
+    headers.Authorization = `Bearer ${payload.authToken}`;
+  }
   const res = await callBackendJson<{
     token: string;
     user: AuthUser;
@@ -355,8 +384,16 @@ export async function registerAccount(payload: {
     error?: string;
   }>('/api/auth/register', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
+    headers,
+    body: JSON.stringify({
+      fullName: payload.fullName,
+      phone: payload.phone,
+      username: payload.username,
+      password: payload.password,
+      pin: payload.pin,
+      role: payload.role,
+      ...(payload.adminPasscode ? { adminPasscode: payload.adminPasscode } : {}),
+    }),
   });
   if (res.kind === 'api') {
     if (!res.ok) {
@@ -371,6 +408,11 @@ export async function registerAccount(payload: {
   }
 
   const accounts = readLocalAccounts();
+  if (payload.role === 'admin' && accounts.some((a) => a.role === 'admin')) {
+    throw new Error(
+      'Chế độ lưu trình duyệt đã có tài khoản Quản trị viên. Vui lòng đăng nhập bằng tài khoản Admin hoặc chọn vai trò Người chăm sóc.'
+    );
+  }
   const userClean = (payload.username || payload.phone).trim().toLowerCase();
   if (
     accounts.some(
@@ -717,10 +759,12 @@ export async function saveHealthSettings(payload: {
         ...d,
         id: d.id || `tray-${Date.now()}-${idx}`,
         trayNumber: getTrayNumberForPeriod(d.period),
+        quantity: String(d.quantity ?? '1 viên').trim() || '1 viên',
         preMealNote: String(d.preMealNote ?? '').trim(),
         dosageNote: String(d.dosageNote ?? '').trim(),
         medicineName: String(d.medicineName ?? '').trim() || 'Túm thuốc cần uống',
         time: String(d.time || '07:00').trim(),
+        dispenseState: d.taken ? 'confirmed_taken' : d.dispenseState || 'waiting',
       }))
     : state.doses;
 
@@ -834,13 +878,45 @@ export async function postSosEvent(payload: {
   return { state: nextState, alert };
 }
 
-export async function askDoctorAi(question: string): Promise<string> {
+export async function askDoctorAi(
+  question: string,
+  context?: {
+    dataMode?: DataMode;
+    isEsp32Online?: boolean;
+    environment?: EnvironmentReading;
+    purifier?: AutoPurifierStatus;
+    doses?: MedicationDose[];
+  }
+): Promise<string> {
+  const trayContext = context?.doses
+    ? context.doses
+        .map(
+          (d) =>
+            `Khay ${d.trayNumber} (${d.time} ${d.period}): ${d.medicineName} (${d.quantity || '1 viên'}) - ${d.taken ? 'Đã xác nhận uống' : d.dispenseState || 'Chờ'}`
+        )
+        .join('; ')
+    : undefined;
+
   const res = await callBackendJson<{ answer?: string }>(
     '/api/doctor/ask',
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ question }),
+      body: JSON.stringify({
+        question,
+        dataMode: context?.dataMode || 'REAL',
+        isEsp32Online: context?.isEsp32Online ?? true,
+        sensorContext: context?.environment
+          ? {
+              temperature: context.environment.temperature,
+              humidity: context.environment.humidity,
+              mq135Adc: context.environment.mq135Adc ?? 0,
+              aqi: context.environment.aqi,
+              fanLabel: context.purifier?.levelLabel,
+            }
+          : undefined,
+        trayContext,
+      }),
     },
     8000
   );
@@ -848,5 +924,14 @@ export async function askDoctorAi(question: string): Promise<string> {
     return res.data.answer;
   }
   const state = readLocalState();
-  return buildLocalDoctorReply(question, state.environment, state.purifier);
+  return buildLocalDoctorReply(
+    question,
+    context?.environment || state.environment,
+    context?.purifier || state.purifier,
+    {
+      dataMode: context?.dataMode,
+      isEsp32Online: context?.isEsp32Online,
+    }
+  );
 }
+

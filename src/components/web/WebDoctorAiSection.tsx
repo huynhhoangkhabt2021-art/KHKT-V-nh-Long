@@ -1,6 +1,21 @@
-import { Info, Mic, MicOff, Send, Stethoscope, Volume2, VolumeX } from 'lucide-react';
+import {
+  FlaskConical,
+  Info,
+  Mic,
+  MicOff,
+  Send,
+  Stethoscope,
+  Volume2,
+  VolumeX,
+} from 'lucide-react';
 import { useRef, useState } from 'react';
 import { askDoctorAi } from '../../services/smartHealthClient';
+import type {
+  AutoPurifierStatus,
+  DataMode,
+  EnvironmentReading,
+  MedicationDose,
+} from '../../types/health';
 import {
   speakVietnamese,
   startVietnameseListening,
@@ -10,9 +25,14 @@ import {
 
 interface WebDoctorAiSectionProps {
   darkMode: boolean;
+  dataMode: DataMode;
+  isEsp32Online: boolean;
+  environment: EnvironmentReading;
+  purifier: AutoPurifierStatus;
+  doses: MedicationDose[];
 }
 
-type TopicFilter = 'all' | 'symptoms' | 'medication' | 'air';
+type TopicFilter = 'all' | 'sensors' | 'medication' | 'symptoms';
 
 const TOPIC_QUESTIONS: Array<{
   id: string;
@@ -22,37 +42,46 @@ const TOPIC_QUESTIONS: Array<{
   summary: string;
 }> = [
   {
+    id: 'q-sensors',
+    topic: 'sensors',
+    categoryLabel: 'Giải thích cảm biến',
+    question:
+      'Giải thích giúp tui chỉ số DHT22 và MQ-135 (ADC) hiện tại có ý nghĩa gì, quạt 3 mức hoạt động ra sao?',
+    summary: 'Hiểu đúng nhiệt độ, độ ẩm, tín hiệu khí MQ-135 và chế độ quạt.',
+  },
+  {
+    id: 'q-med-usage',
+    topic: 'medication',
+    categoryLabel: 'Hướng dẫn dùng thiết bị',
+    question:
+      'Hướng dẫn tui cách dùng 4 khay thuốc và phân biệt Đã phát với Đã xác nhận uống?',
+    summary: 'Quy trình đẩy khay Servo, đèn LED/loa và cảm biến hồng ngoại.',
+  },
+  {
     id: 'q-bp-dizzy',
     topic: 'symptoms',
-    categoryLabel: 'Triệu chứng & Bệnh nền',
+    categoryLabel: 'Hỏi đáp sức khỏe',
     question:
-      'Tui cảm thấy hơi mệt, chóng mặt, tui có bệnh nền về huyết áp cao á, thì bây giờ tui cần làm gì?',
-    summary: 'Hướng dẫn từng bước xử trí an toàn khi mệt, chóng mặt kèm tăng huyết áp.',
-  },
-  {
-    id: 'q-med',
-    topic: 'medication',
-    categoryLabel: 'Uống 4 khay thuốc',
-    question: 'Uống thuốc 4 khay trước hay sau ăn và nếu lỡ quên một cữ thì làm sao?',
-    summary: 'Lưu ý trước khi uống thuốc cho từng buổi Sáng, Trưa, Chiều, Tối.',
-  },
-  {
-    id: 'q-air',
-    topic: 'air',
-    categoryLabel: 'Không khí & Hô hấp',
-    question: 'Khi phòng báo ô nhiễm không khí tăng cao hoặc khó thở nên làm gì?',
-    summary: 'Cách kiểm tra máy lọc tự động, thông thoáng phòng và thở chúm môi.',
+      'Tui cảm thấy hơi mệt, chóng mặt, có bệnh nền huyết áp cao thì cần xử trí bước đầu thế nào?',
+    summary: 'Hướng dẫn nghỉ ngơi an toàn, theo dõi và dấu hiệu cần gọi 115.',
   },
 ];
 
 const FILTERS: Array<{ id: TopicFilter; label: string }> = [
   { id: 'all', label: 'Tất cả' },
-  { id: 'symptoms', label: 'Triệu chứng & Bệnh nền' },
-  { id: 'medication', label: 'Uống 4 khay thuốc' },
-  { id: 'air', label: 'Không khí & Hô hấp' },
+  { id: 'sensors', label: 'Cảm biến & Quạt' },
+  { id: 'medication', label: 'Hướng dẫn thiết bị' },
+  { id: 'symptoms', label: 'Hỏi đáp sức khỏe' },
 ];
 
-export function WebDoctorAiSection({ darkMode }: WebDoctorAiSectionProps) {
+export function WebDoctorAiSection({
+  darkMode,
+  dataMode,
+  isEsp32Online,
+  environment,
+  purifier,
+  doses,
+}: WebDoctorAiSectionProps) {
   const [filter, setFilter] = useState<TopicFilter>('all');
   const [question, setQuestion] = useState('');
   const [lastAsked, setLastAsked] = useState<string | null>(null);
@@ -79,7 +108,13 @@ export function WebDoctorAiSection({ darkMode }: WebDoctorAiSectionProps) {
     setSpeakingAnswer(false);
 
     try {
-      const reply = await askDoctorAi(clean);
+      const reply = await askDoctorAi(clean, {
+        dataMode,
+        isEsp32Online,
+        environment,
+        purifier,
+        doses,
+      });
       setAnswer(reply);
       setQuestion('');
       speakVietnamese(reply, {
@@ -88,7 +123,7 @@ export function WebDoctorAiSection({ darkMode }: WebDoctorAiSectionProps) {
       });
     } catch {
       setAnswer(
-        'Hiện chưa kết nối được với Bác sĩ AI. Nếu cần hỗ trợ gấp, xin bấm nút Đỏ Cấp Cứu SOS.'
+        'Hiện chưa kết nối được với Trợ lý AI. Nếu cần hỗ trợ khẩn cấp, xin bấm nút Đỏ Cấp Cứu SOS.'
       );
     } finally {
       setLoading(false);
@@ -148,7 +183,7 @@ export function WebDoctorAiSection({ darkMode }: WebDoctorAiSectionProps) {
   return (
     <section
       id="bac-si-ai"
-      aria-label="Bác sĩ AI tư vấn sức khỏe"
+      aria-label="Trợ lý AI Gemini tư vấn sức khỏe và thiết bị"
       className={`border-y py-10 transition-colors ${
         darkMode
           ? 'bg-slate-900/60 border-slate-800 text-white'
@@ -159,7 +194,7 @@ export function WebDoctorAiSection({ darkMode }: WebDoctorAiSectionProps) {
         <div className="flex flex-col xl:flex-row xl:items-end justify-between gap-4">
           <div className="min-w-0">
             <p className="text-[0.9rem] font-bold text-[#0D9488]">
-              Bác sĩ gia đình trực tuyến 24/7
+              Trợ lý AI Gemini · Giải thích cảm biến, thiết bị &amp; sức khỏe thường thức
             </p>
             <h2
               className="text-[1.65rem] sm:text-[1.85rem] font-extrabold tracking-tight"
@@ -167,19 +202,35 @@ export function WebDoctorAiSection({ darkMode }: WebDoctorAiSectionProps) {
             >
               Tư vấn sức khỏe bằng giọng nói &amp; văn bản
             </h2>
-            <p
-              className={`mt-2 inline-flex items-center gap-2 rounded-xl border px-3.5 py-2 text-[0.92rem] font-semibold ${
-                darkMode
-                  ? 'bg-amber-950/40 border-amber-700/60 text-amber-200'
-                  : 'bg-[#FFFBEB] border-amber-200 text-[#92400E]'
-              }`}
-            >
-              <Info className="w-4 h-4 shrink-0" aria-hidden="true" />
-              <span>
-                <strong>Thông tin chỉ mang tính chất tham khảo.</strong> Không thay thế
-                chẩn đoán hay đơn thuốc trực tiếp của bác sĩ chuyên khoa.
-              </span>
-            </p>
+            <div className="flex flex-wrap gap-2 mt-2">
+              <p
+                className={`inline-flex items-center gap-2 rounded-xl border px-3.5 py-2 text-[0.9rem] font-semibold ${
+                  darkMode
+                    ? 'bg-amber-950/40 border-amber-700/60 text-amber-200'
+                    : 'bg-[#FFFBEB] border-amber-200 text-[#92400E]'
+                }`}
+              >
+                <Info className="w-4 h-4 shrink-0" aria-hidden="true" />
+                <span>
+                  <strong>Thông tin chỉ mang tính chất tham khảo.</strong> Trợ lý AI KHÔNG tự chẩn đoán bệnh và KHÔNG tự ý thay đổi liều thuốc.
+                </span>
+              </p>
+
+              {dataMode === 'SIMULATION' && (
+                <p
+                  className={`inline-flex items-center gap-2 rounded-xl border px-3.5 py-2 text-[0.9rem] font-bold ${
+                    darkMode
+                      ? 'bg-slate-800 border-amber-600 text-amber-300'
+                      : 'bg-white border-amber-300 text-[#B45309]'
+                  }`}
+                >
+                  <FlaskConical className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  <span>
+                    Đang ở chế độ SIMULATION — AI không coi số đo mô phỏng là tình trạng bệnh nhân thật.
+                  </span>
+                </p>
+              )}
+            </div>
           </div>
 
           <div className="flex flex-wrap lg:flex-nowrap items-center gap-2 shrink-0">
@@ -215,11 +266,11 @@ export function WebDoctorAiSection({ darkMode }: WebDoctorAiSectionProps) {
                 <p className="text-[0.85rem] font-bold text-[#0D9488]">
                   {item.categoryLabel}
                 </p>
-                <h3 className="text-[1.08rem] font-extrabold mt-1 group-hover:text-[#0D9488] leading-snug">
+                <h3 className="text-[1.06rem] font-extrabold mt-1 group-hover:text-[#0D9488] leading-snug">
                   {item.question}
                 </h3>
                 <p
-                  className={`text-[0.92rem] mt-1.5 ${
+                  className={`text-[0.9rem] mt-1.5 ${
                     darkMode ? 'text-slate-300' : 'text-[#475569]'
                   }`}
                 >
@@ -265,14 +316,14 @@ export function WebDoctorAiSection({ darkMode }: WebDoctorAiSectionProps) {
               className="lg:col-span-8 flex items-stretch gap-3"
             >
               <label htmlFor="web-doctor-input" className="sr-only">
-                Nhập câu hỏi sức khỏe cho Bác sĩ AI
+                Nhập câu hỏi cho Trợ lý AI
               </label>
               <input
                 id="web-doctor-input"
                 type="text"
                 value={question}
                 onChange={(e) => setQuestion(e.target.value)}
-                placeholder="Nhập triệu chứng hoặc tình trạng hiện tại (ví dụ: mệt, chóng mặt, huyết áp cao...)"
+                placeholder="Hỏi về chỉ số DHT22/MQ-135, cách dùng khay thuốc hoặc triệu chứng..."
                 className={`flex-1 min-w-0 min-h-[60px] rounded-2xl border px-4 text-[1rem] focus:outline-none focus:ring-4 focus:ring-[#0D9488]/25 focus:border-[#0D9488] ${
                   darkMode
                     ? 'bg-slate-800 border-slate-600 text-white placeholder:text-slate-400'
@@ -308,7 +359,7 @@ export function WebDoctorAiSection({ darkMode }: WebDoctorAiSectionProps) {
                 <div className="flex items-center gap-2 text-[#0D9488] font-bold text-[0.98rem]">
                   <Stethoscope className="w-5 h-5 shrink-0" aria-hidden="true" />
                   <span>
-                    {lastAsked ? `Câu hỏi: "${lastAsked}"` : 'Lời khuyên từ Bác sĩ AI'}
+                    {lastAsked ? `Câu hỏi: "${lastAsked}"` : 'Giải đáp từ Trợ lý AI'}
                   </span>
                 </div>
                 {answer && !loading && (
@@ -334,7 +385,7 @@ export function WebDoctorAiSection({ darkMode }: WebDoctorAiSectionProps) {
 
               {loading ? (
                 <p className="text-[1.05rem] font-bold text-[#0056B3] dark:text-sky-300">
-                  Bác sĩ đang phân tích triệu chứng của bác để hướng dẫn đúng trọng tâm...
+                  Trợ lý AI đang tổng hợp thông tin an toàn và đúng trọng tâm...
                 </p>
               ) : (
                 <>
@@ -350,8 +401,7 @@ export function WebDoctorAiSection({ darkMode }: WebDoctorAiSectionProps) {
                   >
                     <Info className="w-4 h-4 shrink-0" aria-hidden="true" />
                     <span>
-                      Thông tin chỉ mang tính chất tham khảo. Khi có dấu hiệu nguy hiểm,
-                      vui lòng gọi 115 hoặc dùng Mục SOS Khẩn cấp.
+                      Thông tin chỉ mang tính chất tham khảo — không thay thế chẩn đoán hay đơn thuốc bác sĩ.
                     </span>
                   </p>
                 </>

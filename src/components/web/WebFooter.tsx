@@ -55,6 +55,24 @@ export function WebFooter({ primaryContact, onSelectView }: WebFooterProps) {
             <li>
               <button
                 type="button"
+                onClick={() => onSelectView('alerts')}
+                className="hover:text-[#2DD4BF] transition-colors text-left"
+              >
+                Trung tâm Cảnh báo
+              </button>
+            </li>
+            <li>
+              <button
+                type="button"
+                onClick={() => onSelectView('history')}
+                className="hover:text-[#2DD4BF] transition-colors text-left"
+              >
+                Lịch sử hoạt động &amp; CSV
+              </button>
+            </li>
+            <li>
+              <button
+                type="button"
                 onClick={() => onSelectView('health-record')}
                 className="hover:text-[#2DD4BF] transition-colors text-left"
               >

@@ -5,18 +5,25 @@ import {
   EyeOff,
   Grid3X3,
   HeartPulse,
+  KeyRound,
   Lock,
   Phone,
   Pill,
+  ShieldCheck,
   User,
   X,
 } from 'lucide-react';
-import { useRef, useState } from 'react';
-import { loginAccount, registerAccount } from '../../services/smartHealthClient';
-import type { AuthUser, SmartHealthState } from '../../types/health';
+import { useEffect, useRef, useState } from 'react';
+import {
+  fetchAdminStatus,
+  loginAccount,
+  registerAccount,
+} from '../../services/smartHealthClient';
+import type { AuthUser, SmartHealthState, UserRole } from '../../types/health';
 
 interface WebAuthModalProps {
   darkMode: boolean;
+  authToken?: string | null;
   onClose: () => void;
   onAuthSuccess: (payload: {
     token: string;
@@ -27,6 +34,7 @@ interface WebAuthModalProps {
 
 export function WebAuthModal({
   darkMode,
+  authToken = null,
   onClose,
   onAuthSuccess,
 }: WebAuthModalProps) {
@@ -43,6 +51,12 @@ export function WebAuthModal({
   const [regFullName, setRegFullName] = useState('');
   const [regPhone, setRegPhone] = useState('');
   const [regPassword, setRegPassword] = useState('');
+  const [regRole, setRegRole] = useState<Extract<UserRole, 'caregiver' | 'admin'>>('caregiver');
+  const [regAdminPasscode, setRegAdminPasscode] = useState('');
+  const [adminStatus, setAdminStatus] = useState<{
+    hasAdmin: boolean;
+    passcodeConfigured: boolean;
+  }>({ hasAdmin: false, passcodeConfigured: false });
   const [showRegPassword, setShowRegPassword] = useState(false);
   const [regPinDigits, setRegPinDigits] = useState<[string, string, string, string]>([
     '',
@@ -52,6 +66,10 @@ export function WebAuthModal({
   ]);
   const [regLoading, setRegLoading] = useState(false);
   const [regError, setRegError] = useState<string | null>(null);
+
+  useEffect(() => {
+    void fetchAdminStatus().then(setAdminStatus).catch(() => undefined);
+  }, []);
 
   const pinBoxRefs = [
     useRef<HTMLInputElement>(null),
@@ -141,7 +159,11 @@ export function WebAuthModal({
         username: regPhone.trim(),
         password: regPassword,
         pin,
-        role: 'caregiver',
+        role: regRole,
+        ...(regRole === 'admin' && regAdminPasscode
+          ? { adminPasscode: regAdminPasscode.trim() }
+          : {}),
+        authToken,
       });
       onAuthSuccess({ token: data.token, user: data.user, state: data.state });
     } catch (err) {
@@ -202,14 +224,19 @@ export function WebAuthModal({
         </button>
       </div>
 
-      {/* Main 2-Card Layout matching reference image */}
+      {/* Main 2-Card Layout */}
       <div className="max-w-[980px] w-full mx-auto my-auto grid grid-cols-1 md:grid-cols-[1fr_auto_1fr] gap-6 lg:gap-10 items-center">
         {/* Left Card: Đăng nhập */}
         <section
           aria-label="Đăng nhập tài khoản"
           className={`rounded-[24px] border p-6 sm:p-8 flex flex-col gap-5 ${cardClass}`}
         >
-          <h2 className="text-[1.85rem] font-extrabold tracking-tight">Đăng nhập</h2>
+          <div>
+            <h2 className="text-[1.85rem] font-extrabold tracking-tight">Đăng nhập</h2>
+            <p className="text-[0.86rem] opacity-75 mt-1">
+              Hỗ trợ phân quyền <strong>Admin</strong> (điều khiển quạt, sửa lịch) &amp; <strong>Người chăm sóc</strong> (xem &amp; xác nhận uống).
+            </p>
+          </div>
 
           {loginError && (
             <div
@@ -221,7 +248,6 @@ export function WebAuthModal({
           )}
 
           <form onSubmit={(e) => void handleLoginSubmit(e)} className="flex flex-col gap-4">
-            {/* Phone / Identifier */}
             <label
               className={`min-h-[54px] rounded-xl border px-3 py-1.5 flex items-center gap-3 transition-all cursor-text ${inputBoxClass}`}
             >
@@ -235,13 +261,12 @@ export function WebAuthModal({
                 type="text"
                 value={loginPhone}
                 onChange={(e) => setLoginPhone(e.target.value)}
-                placeholder="Số điện thoại"
+                placeholder="Số điện thoại hoặc tên đăng nhập"
                 aria-label="Số điện thoại đăng nhập"
                 className="w-full bg-transparent text-[1.02rem] font-medium focus:outline-none"
               />
             </label>
 
-            {/* Password */}
             <label
               className={`min-h-[54px] rounded-xl border px-3 py-1.5 flex items-center gap-3 transition-all cursor-text ${inputBoxClass}`}
             >
@@ -273,7 +298,6 @@ export function WebAuthModal({
               </button>
             </label>
 
-            {/* 4-Digit PIN Login */}
             <label
               className={`min-h-[54px] rounded-xl border px-3 py-1.5 flex items-center gap-3 transition-all cursor-text ${inputBoxClass}`}
             >
@@ -289,7 +313,7 @@ export function WebAuthModal({
                 maxLength={4}
                 value={loginPin}
                 onChange={(e) => setLoginPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
-                placeholder="Đăng nhập bằng mã PIN 4 số"
+                placeholder="Đăng nhập nhanh bằng mã PIN 4 số"
                 aria-label="Đăng nhập bằng mã PIN 4 số"
                 className="w-full bg-transparent text-[1.02rem] font-medium focus:outline-none"
               />
@@ -330,7 +354,7 @@ export function WebAuthModal({
           </div>
         </section>
 
-        {/* Center Decorative Care Icons Column matching reference */}
+        {/* Center Decorative Care Icons Column */}
         <div
           aria-hidden="true"
           className="hidden md:flex flex-col items-center justify-center gap-10 px-2"
@@ -367,7 +391,7 @@ export function WebAuthModal({
         {/* Right Card: Đăng ký */}
         <section
           aria-label="Đăng ký tài khoản mới"
-          className={`rounded-[24px] border p-6 sm:p-8 flex flex-col gap-5 ${cardClass}`}
+          className={`rounded-[24px] border p-6 sm:p-8 flex flex-col gap-4 ${cardClass}`}
         >
           <h2 className="text-[1.85rem] font-extrabold tracking-tight">Đăng ký</h2>
 
@@ -380,10 +404,75 @@ export function WebAuthModal({
             </div>
           )}
 
-          <form onSubmit={(e) => void handleRegisterSubmit(e)} className="flex flex-col gap-4">
-            {/* Full Name */}
+          <form onSubmit={(e) => void handleRegisterSubmit(e)} className="flex flex-col gap-3.5">
+            {/* Role Selector (Caregiver vs Admin) */}
+            <div>
+              <p className="text-[0.86rem] font-bold mb-1.5 flex items-center gap-1.5">
+                <ShieldCheck className="w-4 h-4 text-[#0D9488]" aria-hidden="true" />
+                <span>Chọn vai trò tài khoản</span>
+              </p>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setRegRole('caregiver')}
+                  className={`min-h-[44px] rounded-xl border px-3 text-[0.86rem] font-bold transition-colors ${
+                    regRole === 'caregiver'
+                      ? 'bg-[#0D9488] border-[#0D9488] text-white'
+                      : darkMode
+                        ? 'bg-slate-800 border-slate-600 text-slate-300'
+                        : 'bg-white border-slate-300 text-[#334155]'
+                  }`}
+                >
+                  Người chăm sóc
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setRegRole('admin')}
+                  className={`min-h-[44px] rounded-xl border px-3 text-[0.86rem] font-bold transition-colors ${
+                    regRole === 'admin'
+                      ? 'bg-[#0056B3] border-[#0056B3] text-white'
+                      : darkMode
+                        ? 'bg-slate-800 border-slate-600 text-slate-300'
+                        : 'bg-white border-slate-300 text-[#334155]'
+                  }`}
+                >
+                  Quản trị viên (Admin)
+                </button>
+              </div>
+              {regRole === 'admin' && (
+                <p className="text-[0.78rem] mt-1.5 opacity-80">
+                  {adminStatus.passcodeConfigured
+                    ? 'Máy chủ yêu cầu nhập mã ADMIN_PASSCODE để tạo tài khoản Admin.'
+                    : !adminStatus.hasAdmin
+                      ? 'Hệ thống chưa có Admin — bạn có thể đăng ký làm Quản trị viên đầu tiên.'
+                      : 'Hệ thống đã có tài khoản Quản trị viên. Cần phiên Admin đang đăng nhập hoặc mã ADMIN_PASSCODE.'}
+                </p>
+              )}
+            </div>
+
+            {regRole === 'admin' && adminStatus.passcodeConfigured && (
+              <label
+                className={`min-h-[50px] rounded-xl border px-3 py-1.5 flex items-center gap-3 transition-all cursor-text ${inputBoxClass}`}
+              >
+                <span
+                  className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 ${badgeIconClass}`}
+                >
+                  <KeyRound className="w-5 h-5" aria-hidden="true" />
+                </span>
+                <input
+                  id="reg-admin-passcode"
+                  type="password"
+                  value={regAdminPasscode}
+                  onChange={(e) => setRegAdminPasscode(e.target.value)}
+                  placeholder="Mã xác thực Quản trị viên"
+                  aria-label="Mã xác thực Quản trị viên"
+                  className="w-full bg-transparent text-[0.98rem] font-medium focus:outline-none"
+                />
+              </label>
+            )}
+
             <label
-              className={`min-h-[54px] rounded-xl border px-3 py-1.5 flex items-center gap-3 transition-all cursor-text ${inputBoxClass}`}
+              className={`min-h-[52px] rounded-xl border px-3 py-1.5 flex items-center gap-3 transition-all cursor-text ${inputBoxClass}`}
             >
               <span
                 className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 ${badgeIconClass}`}
@@ -401,9 +490,8 @@ export function WebAuthModal({
               />
             </label>
 
-            {/* Phone */}
             <label
-              className={`min-h-[54px] rounded-xl border px-3 py-1.5 flex items-center gap-3 transition-all cursor-text ${inputBoxClass}`}
+              className={`min-h-[52px] rounded-xl border px-3 py-1.5 flex items-center gap-3 transition-all cursor-text ${inputBoxClass}`}
             >
               <span
                 className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 ${badgeIconClass}`}
@@ -421,9 +509,8 @@ export function WebAuthModal({
               />
             </label>
 
-            {/* Password */}
             <label
-              className={`min-h-[54px] rounded-xl border px-3 py-1.5 flex items-center gap-3 transition-all cursor-text ${inputBoxClass}`}
+              className={`min-h-[52px] rounded-xl border px-3 py-1.5 flex items-center gap-3 transition-all cursor-text ${inputBoxClass}`}
             >
               <span
                 className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 ${badgeIconClass}`}
@@ -435,7 +522,7 @@ export function WebAuthModal({
                 type={showRegPassword ? 'text' : 'password'}
                 value={regPassword}
                 onChange={(e) => setRegPassword(e.target.value)}
-                placeholder="Mật khẩu"
+                placeholder="Mật khẩu (tối thiểu 4 ký tự)"
                 aria-label="Mật khẩu đăng ký"
                 className="w-full bg-transparent text-[1.02rem] font-medium focus:outline-none"
               />
@@ -453,7 +540,7 @@ export function WebAuthModal({
               </button>
             </label>
 
-            {/* 4-Box PIN Setup matching reference */}
+            {/* 4-Box PIN Setup */}
             <div className="flex items-start gap-3 pt-0.5">
               <span
                 className={`w-10 h-10 mt-6 rounded-xl flex items-center justify-center shrink-0 ${badgeIconClass}`}
@@ -462,7 +549,7 @@ export function WebAuthModal({
                 <Grid3X3 className="w-5 h-5" />
               </span>
               <div className="flex-1">
-                <p className="text-[0.98rem] font-semibold mb-2">
+                <p className="text-[0.95rem] font-semibold mb-1.5">
                   Thiết lập mã PIN 4 số
                 </p>
                 <div className="grid grid-cols-4 gap-2.5">
@@ -477,7 +564,7 @@ export function WebAuthModal({
                       value={regPinDigits[idx]}
                       onChange={(e) => handlePinDigitChange(idx, e.target.value)}
                       onKeyDown={(e) => handlePinDigitKeyDown(idx, e)}
-                      className={`h-12 w-full rounded-xl border text-center text-[1.25rem] font-extrabold tabular-nums focus:outline-none transition-all ${
+                      className={`h-11 w-full rounded-xl border text-center text-[1.2rem] font-extrabold tabular-nums focus:outline-none transition-all ${
                         darkMode
                           ? 'bg-slate-800 border-slate-600 text-white focus:border-[#10B981] focus:ring-2 focus:ring-[#10B981]/30'
                           : 'bg-white border-[#334155]/45 text-[#102A3A] focus:border-[#059669] focus:ring-2 focus:ring-[#059669]/25'
@@ -491,7 +578,7 @@ export function WebAuthModal({
             <button
               type="submit"
               disabled={regLoading}
-              className="min-h-[54px] mt-1 rounded-xl bg-[#008C68] hover:bg-[#007456] active:scale-[0.99] text-white font-extrabold text-[1.04rem] tracking-wide shadow-md shadow-[#008C68]/20 transition-all disabled:opacity-60"
+              className="min-h-[52px] mt-1 rounded-xl bg-[#008C68] hover:bg-[#007456] active:scale-[0.99] text-white font-extrabold text-[1.04rem] tracking-wide shadow-md shadow-[#008C68]/20 transition-all disabled:opacity-60"
             >
               {regLoading ? 'ĐANG TẠO TÀI KHOẢN...' : 'ĐĂNG KÝ TÀI KHOẢN'}
             </button>

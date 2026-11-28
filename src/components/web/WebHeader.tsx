@@ -1,14 +1,29 @@
 import {
+  BellRing,
+  CheckCircle2,
+  CloudOff,
+  FlaskConical,
   HeartPulse,
+  Loader2,
   LogIn,
   LogOut,
   Moon,
   PhoneCall,
+  Radio,
   Sun,
   UserCheck,
+  Wifi,
+  WifiOff,
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
-import type { AppView, AuthUser, SosContact } from '../../types/health';
+import type {
+  AppView,
+  AuthUser,
+  DataMode,
+  SosContact,
+  SyncStatusState,
+} from '../../types/health';
+import { getRoleDisplayLabel } from '../../utils/telemetryModeLogic';
 
 interface WebHeaderProps {
   activeView: AppView;
@@ -17,6 +32,12 @@ interface WebHeaderProps {
   primaryContact?: SosContact;
   darkMode: boolean;
   onToggleDarkMode: () => void;
+  dataMode: DataMode;
+  onChangeDataMode: (mode: DataMode) => void;
+  esp32StatusLabel: 'ONLINE' | 'OFFLINE';
+  esp32LastUpdatedDisplay: string;
+  syncStatus: SyncStatusState;
+  newAlertCount: number;
   onOpenAuth: () => void;
   onLogout: () => void;
   onOpenSos: () => void;
@@ -46,12 +67,38 @@ function formatLiveDateTime(now: Date): { time: string; date: string } {
   };
 }
 
+function HeaderLiveClock({ darkMode }: { darkMode: boolean }) {
+  const [now, setNow] = useState(() => new Date());
+
+  useEffect(() => {
+    const id = window.setInterval(() => setNow(new Date()), 1000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  const { time, date } = formatLiveDateTime(now);
+
+  return (
+    <div
+      className={`hidden xl:flex flex-col items-end px-3 py-1 rounded-xl border tabular-nums ${
+        darkMode
+          ? 'bg-slate-800 border-slate-700 text-slate-200'
+          : 'bg-[#F8FAFC] border-slate-200 text-[#0F172A]'
+      }`}
+    >
+      <span className="text-[0.88rem] font-extrabold leading-tight">{time}</span>
+      <span className="text-[0.72rem] opacity-75 leading-tight">{date}</span>
+    </div>
+  );
+}
+
 export const NAV_ITEMS: Array<{ view: AppView; label: string }> = [
   { view: 'home', label: 'Trang chủ' },
-  { view: 'sensors', label: 'Hệ thống đo sức khỏe' },
+  { view: 'sensors', label: 'Môi trường' },
   { view: 'trays', label: '4 Khay Thuốc' },
-  { view: 'health-record', label: 'Hồ sơ sức khỏe' },
-  { view: 'sos', label: 'Mục SOS Khẩn cấp' },
+  { view: 'alerts', label: 'Cảnh báo' },
+  { view: 'history', label: 'Lịch sử' },
+  { view: 'health-record', label: 'Hồ sơ' },
+  { view: 'sos', label: 'SOS Khẩn cấp' },
   { view: 'doctor-ai', label: 'Bác sĩ AI' },
   { view: 'docs', label: 'Tài liệu y tế' },
   { view: 'settings', label: 'Cài đặt' },
@@ -64,19 +111,16 @@ export function WebHeader({
   primaryContact,
   darkMode,
   onToggleDarkMode,
+  dataMode,
+  onChangeDataMode,
+  esp32StatusLabel,
+  esp32LastUpdatedDisplay,
+  syncStatus,
+  newAlertCount,
   onOpenAuth,
   onLogout,
   onOpenSos,
 }: WebHeaderProps) {
-  const [now, setNow] = useState(() => new Date());
-
-  useEffect(() => {
-    const id = window.setInterval(() => setNow(new Date()), 1000);
-    return () => window.clearInterval(id);
-  }, []);
-
-  const { time, date } = formatLiveDateTime(now);
-
   return (
     <div className="sticky top-0 z-40 print:hidden">
       {/* Topmost Teal Bar with Top-Right Login / Register Trigger */}
@@ -98,7 +142,10 @@ export function WebHeader({
               <div className="flex items-center gap-2">
                 <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white/15 text-white text-[0.8rem] font-bold">
                   <UserCheck className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                  <span className="max-w-[130px] truncate">{user.fullName}</span>
+                  <span className="max-w-[140px] truncate">{user.fullName}</span>
+                  <span className="opacity-85 text-[0.74rem]">
+                    ({user.role === 'admin' ? 'Admin' : 'Chăm sóc'})
+                  </span>
                 </span>
                 <button
                   type="button"
@@ -150,7 +197,9 @@ export function WebHeader({
                   darkMode ? 'text-slate-300' : 'text-[#475569]'
                 }`}
               >
-                Hệ thống chăm sóc sức khỏe thông minh cho người cao tuổi theo thời gian thực
+                {user
+                  ? `Đang đăng nhập: ${getRoleDisplayLabel(user.role)}`
+                  : 'Hệ thống chăm sóc sức khỏe thông minh cho người cao tuổi'}
               </p>
             </div>
           </button>
@@ -159,7 +208,9 @@ export function WebHeader({
             <button
               type="button"
               onClick={onToggleDarkMode}
-              aria-label={darkMode ? 'Chuyển sang giao diện Sáng' : 'Chuyển sang giao diện Tối'}
+              aria-label={
+                darkMode ? 'Chuyển sang giao diện Sáng' : 'Chuyển sang giao diện Tối'
+              }
               className={`min-h-[42px] px-2.5 sm:px-3 py-1.5 rounded-xl border text-[0.84rem] font-bold flex items-center gap-1.5 transition-colors whitespace-nowrap ${
                 darkMode
                   ? 'bg-slate-800 border-slate-600 text-amber-300 hover:bg-slate-700'
@@ -179,16 +230,7 @@ export function WebHeader({
               )}
             </button>
 
-            <div
-              className={`hidden xl:flex flex-col items-end px-3 py-1 rounded-xl border tabular-nums ${
-                darkMode
-                  ? 'bg-slate-800 border-slate-700 text-slate-200'
-                  : 'bg-[#F8FAFC] border-slate-200 text-[#0F172A]'
-              }`}
-            >
-              <span className="text-[0.88rem] font-extrabold leading-tight">{time}</span>
-              <span className="text-[0.72rem] opacity-75 leading-tight">{date}</span>
-            </div>
+            <HeaderLiveClock darkMode={darkMode} />
 
             <button
               type="button"
@@ -200,6 +242,114 @@ export function WebHeader({
               <span className="sm:hidden">SOS</span>
               <span className="hidden sm:inline">Cấp cứu SOS</span>
             </button>
+          </div>
+        </div>
+
+        {/* Strict Data Mode Strip: REAL vs SIMULATION + ESP32 Status + Sync Status */}
+        <div
+          className={`border-t px-3 sm:px-6 py-1.5 text-[0.8rem] ${
+            dataMode === 'SIMULATION'
+              ? darkMode
+                ? 'bg-amber-950/50 border-amber-800/70 text-amber-200'
+                : 'bg-[#FFFBEB] border-amber-200 text-[#92400E]'
+              : darkMode
+                ? 'bg-slate-900 border-slate-800 text-slate-200'
+                : 'bg-[#F0FDFA] border-teal-100 text-[#134E4A]'
+          }`}
+        >
+          <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-extrabold flex items-center gap-1.5">
+                {dataMode === 'REAL' ? (
+                  <>
+                    <Radio className="w-3.5 h-3.5 text-[#0D9488] shrink-0" aria-hidden="true" />
+                    <span>CHẾ ĐỘ THỰC TẾ (REAL — Chỉ đọc từ ESP32)</span>
+                  </>
+                ) : (
+                  <>
+                    <FlaskConical className="w-3.5 h-3.5 text-[#D97706] shrink-0" aria-hidden="true" />
+                    <span>CHẾ ĐỘ MÔ PHỎNG (SIMULATION — Dữ liệu trình diễn, tách biệt phần cứng)</span>
+                  </>
+                )}
+              </span>
+
+              <span className="opacity-40 hidden sm:inline">|</span>
+
+              <span className="inline-flex items-center gap-1 font-bold">
+                {dataMode === 'SIMULATION' ? (
+                  <span>Mạch ảo: Đang chạy</span>
+                ) : esp32StatusLabel === 'ONLINE' ? (
+                  <>
+                    <Wifi className="w-3.5 h-3.5 text-[#16A34A] shrink-0" aria-hidden="true" />
+                    <span className="text-[#16A34A] dark:text-green-300">ESP32 ONLINE</span>
+                  </>
+                ) : (
+                  <>
+                    <WifiOff className="w-3.5 h-3.5 text-[#DC2626] shrink-0" aria-hidden="true" />
+                    <span className="text-[#DC2626] dark:text-red-300">
+                      ESP32 OFFLINE (Cuối: {esp32LastUpdatedDisplay})
+                    </span>
+                  </>
+                )}
+              </span>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {/* Sync Status Indicator */}
+              <span
+                aria-live="polite"
+                className="inline-flex items-center gap-1 font-semibold opacity-90 mr-1"
+              >
+                {syncStatus.status === 'syncing' && (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" aria-hidden="true" />
+                )}
+                {syncStatus.status === 'synced' && (
+                  <CheckCircle2 className="w-3.5 h-3.5 text-[#16A34A] shrink-0" aria-hidden="true" />
+                )}
+                {syncStatus.status === 'error' && (
+                  <CloudOff className="w-3.5 h-3.5 text-[#DC2626] shrink-0" aria-hidden="true" />
+                )}
+                <span>{syncStatus.message}</span>
+              </span>
+
+              {/* Mode Switcher */}
+              <div
+                role="group"
+                aria-label="Chọn chế độ dữ liệu REAL hoặc SIMULATION"
+                className={`inline-flex rounded-lg border p-0.5 ${
+                  darkMode ? 'bg-slate-800 border-slate-700' : 'bg-white border-slate-300'
+                }`}
+              >
+                <button
+                  type="button"
+                  onClick={() => onChangeDataMode('REAL')}
+                  aria-pressed={dataMode === 'REAL'}
+                  className={`px-2.5 py-1 rounded-md text-[0.76rem] font-extrabold transition-colors whitespace-nowrap ${
+                    dataMode === 'REAL'
+                      ? 'bg-[#0D9488] text-white'
+                      : darkMode
+                        ? 'text-slate-300 hover:text-white'
+                        : 'text-[#334155] hover:text-[#0F172A]'
+                  }`}
+                >
+                  REAL (ESP32)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onChangeDataMode('SIMULATION')}
+                  aria-pressed={dataMode === 'SIMULATION'}
+                  className={`px-2.5 py-1 rounded-md text-[0.76rem] font-extrabold transition-colors whitespace-nowrap ${
+                    dataMode === 'SIMULATION'
+                      ? 'bg-[#D97706] text-white'
+                      : darkMode
+                        ? 'text-slate-300 hover:text-white'
+                        : 'text-[#334155] hover:text-[#0F172A]'
+                  }`}
+                >
+                  SIMULATION
+                </button>
+              </div>
+            </div>
           </div>
         </div>
 
@@ -215,13 +365,14 @@ export function WebHeader({
           <div className="max-w-7xl mx-auto flex items-center gap-1.5 sm:gap-2 overflow-x-auto">
             {NAV_ITEMS.map((item) => {
               const isActive = activeView === item.view;
+              const isAlerts = item.view === 'alerts';
               return (
                 <button
                   key={item.view}
                   type="button"
                   onClick={() => onSelectView(item.view)}
                   aria-current={isActive ? 'page' : undefined}
-                  className={`min-h-[38px] px-3.5 py-1.5 rounded-xl text-[0.82rem] sm:text-[0.88rem] font-bold whitespace-nowrap transition-colors shrink-0 ${
+                  className={`min-h-[38px] px-3.5 py-1.5 rounded-xl text-[0.82rem] sm:text-[0.88rem] font-bold whitespace-nowrap transition-colors shrink-0 flex items-center gap-1.5 ${
                     isActive
                       ? 'bg-[#0D9488] text-white shadow-sm'
                       : darkMode
@@ -229,7 +380,21 @@ export function WebHeader({
                         : 'text-[#334155] hover:bg-[#F0FDFA] hover:text-[#0F766E]'
                   }`}
                 >
-                  {item.label}
+                  {isAlerts && (
+                    <BellRing className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  )}
+                  <span>{item.label}</span>
+                  {isAlerts && newAlertCount > 0 && (
+                    <span
+                      className={`px-1.5 py-0.5 rounded-full text-[0.72rem] font-extrabold tabular-nums ${
+                        isActive
+                          ? 'bg-white text-[#0D9488]'
+                          : 'bg-[#DC2626] text-white'
+                      }`}
+                    >
+                      {newAlertCount}
+                    </span>
+                  )}
                 </button>
               );
             })}

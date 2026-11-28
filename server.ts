@@ -7,6 +7,7 @@ import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import type {
   AuthUser,
   CustomMedicalDoc,
+  DataMode,
   EmergencyMedicalCard,
   Esp32PendingCommand,
   FamilyHealthAlert,
@@ -178,11 +179,15 @@ function getAuthenticatedUser(req: express.Request): AuthUser | null {
   return account ? toAuthUser(account) : null;
 }
 
-function buildFallbackDoctorReply(question: string): string {
+function buildFallbackDoctorReply(
+  question: string,
+  options?: { dataMode?: DataMode; isEsp32Online?: boolean }
+): string {
   return buildLocalDoctorReply(
     question,
     db.publicState.environment,
-    db.publicState.purifier
+    db.publicState.purifier,
+    options
   );
 }
 
@@ -205,6 +210,13 @@ async function startServer() {
     res.json({ ok: true });
   });
 
+  app.get('/api/auth/admin-status', (_req, res) => {
+    res.json({
+      hasAdmin: db.accounts.some((a) => a.role === 'admin'),
+      passcodeConfigured: Boolean((process.env.ADMIN_PASSCODE || '').trim()),
+    });
+  });
+
   // ---- Auth Endpoints ----
   app.post('/api/auth/register', (req, res) => {
     const body = req.body ?? {};
@@ -213,7 +225,17 @@ async function startServer() {
     const phone = String(body.phone || '').trim();
     const password = String(body.password || '');
     const pin = String(body.pin || '').trim();
-    const role = (body.role || 'caregiver') as UserRole;
+    const requestedRole = String(body.role || 'caregiver').trim() as UserRole;
+    const allowedRoles: UserRole[] = [
+      'admin',
+      'caregiver',
+      'elderly',
+      'relative',
+      'doctor',
+    ];
+    const role: UserRole = allowedRoles.includes(requestedRole)
+      ? requestedRole
+      : 'caregiver';
 
     if (!fullName || (!phone && !username) || password.length < 4) {
       res.status(400).json({
@@ -227,6 +249,29 @@ async function startServer() {
         error: 'Mã PIN đăng nhập phải gồm đúng 4 chữ số (0-9).',
       });
       return;
+    }
+
+    if (role === 'admin') {
+      const configuredPasscode = (process.env.ADMIN_PASSCODE || '').trim();
+      const providedPasscode = String(body.adminPasscode || '').trim();
+      const adminExists = db.accounts.some((a) => a.role === 'admin');
+      const caller = getAuthenticatedUser(req);
+
+      if (configuredPasscode) {
+        if (providedPasscode !== configuredPasscode) {
+          res.status(403).json({
+            error:
+              'Mã xác thực Quản trị viên (ADMIN_PASSCODE) chưa đúng. Không thể tạo tài khoản Admin.',
+          });
+          return;
+        }
+      } else if (adminExists && caller?.role !== 'admin') {
+        res.status(403).json({
+          error:
+            'Hệ thống đã có tài khoản Quản trị viên. Vui lòng đăng nhập bằng tài khoản Admin hoặc chọn vai trò Người chăm sóc (Caregiver).',
+        });
+        return;
+      }
     }
 
     const actualUsername = username || phone;
@@ -427,11 +472,15 @@ async function startServer() {
             id: d.id || `tray-${Date.now()}-${idx}`,
             period,
             trayNumber: getTrayNumberForPeriod(period),
+            quantity: String(d.quantity ?? '1 viên').trim() || '1 viên',
             preMealNote: String(d.preMealNote ?? '').trim(),
             dosageNote: String(d.dosageNote ?? '').trim(),
             medicineName: String(d.medicineName ?? '').trim() || 'Túm thuốc cần uống',
             time: String(d.time || '07:00').trim(),
             servoAngle: Math.max(0, Math.min(180, Number(d.servoAngle) || 0)),
+            dispenseState: d.taken
+              ? 'confirmed_taken'
+              : d.dispenseState || 'waiting',
             taken: Boolean(d.taken),
             alarmActive: Boolean(d.alarmActive),
           };
@@ -903,9 +952,14 @@ async function startServer() {
     res.json({ ok: true, state: toPublicState() });
   });
 
-  // ---- Doctor AI (MQ-135, DHT22 & 4-Tray Medicine Guidance) ----
+  // ---- Doctor AI (MQ-135, DHT22, Device Usage & Safe General Health Guidance) ----
   app.post('/api/doctor/ask', async (req, res) => {
-    const question = String(req.body?.question || '').trim();
+    const body = req.body ?? {};
+    const question = String(body.question || '').trim();
+    const dataMode: DataMode = body.dataMode === 'SIMULATION' ? 'SIMULATION' : 'REAL';
+    const isEsp32Online =
+      typeof body.isEsp32Online === 'boolean' ? body.isEsp32Online : true;
+
     if (!question) {
       res.status(400).json({
         error: 'Vui lòng nhập hoặc nói câu hỏi sức khỏe của bác.',
@@ -913,10 +967,37 @@ async function startServer() {
       return;
     }
 
+    const sensorCtx =
+      body.sensorContext && typeof body.sensorContext === 'object'
+        ? (body.sensorContext as Record<string, unknown>)
+        : {};
+    const tempVal = Number(
+      sensorCtx.temperature ?? db.publicState.environment.temperature ?? 0
+    );
+    const humVal = Number(
+      sensorCtx.humidity ?? db.publicState.environment.humidity ?? 0
+    );
+    const adcVal = Number(
+      sensorCtx.mq135Adc ?? db.publicState.environment.mq135Adc ?? 0
+    );
+    const aqiVal = Number(sensorCtx.aqi ?? db.publicState.environment.aqi ?? 0);
+    const fanLabel = String(
+      sensorCtx.fanLabel || db.publicState.purifier.levelLabel || 'Đang nghỉ'
+    );
+    const traySummary =
+      typeof body.trayContext === 'string' && body.trayContext.trim()
+        ? body.trayContext.trim()
+        : db.publicState.doses
+            .map(
+              (d) =>
+                `Khay ${d.trayNumber} (${d.time} ${d.period}): ${d.medicineName} (${d.quantity || '1 viên'}) - ${d.taken ? 'Đã uống' : 'Chưa uống'}`
+            )
+            .join('; ');
+
     const apiKey = process.env.GEMINI_API_KEY;
     if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
       res.json({
-        answer: buildFallbackDoctorReply(question),
+        answer: buildFallbackDoctorReply(question, { dataMode, isEsp32Online }),
         source: 'local',
       });
       return;
@@ -932,26 +1013,37 @@ async function startServer() {
         },
       });
 
-      const env = db.publicState.environment;
-      const trayList = db.publicState.doses
-        .map(
-          (d) =>
-            `Khay ${d.trayNumber} (${d.time} ${d.period}): ${d.medicineName} - ${d.taken ? 'Đã uống' : 'Chưa uống'}`
-        )
-        .join('; ');
-      const contextSummary = `Môi trường phòng đo bởi MQ-135: ${env.aqi} AQI (${env.mq135Ppm} ppm); cảm biến DHT22: ${env.temperature}°C, độ ẩm ${env.humidity}%. Máy lọc không khí tự động: ${db.publicState.purifier.levelLabel}. Lịch 4 khay thuốc: ${trayList}.`;
+      const modeDescriptor =
+        dataMode === 'SIMULATION'
+          ? 'CHẾ ĐỘ ĐANG XEM: SIMULATION (Dữ liệu mô phỏng trình diễn — TUYỆT ĐỐI KHÔNG coi là dữ liệu bệnh nhân hay môi trường thật).'
+          : isEsp32Online
+            ? 'CHẾ ĐỘ ĐANG XEM: REAL (ESP32 đang ONLINE).'
+            : 'CHẾ ĐỘ ĐANG XEM: REAL nhưng ESP32 đang OFFLINE — không có dữ liệu cảm biến trực tiếp hiện tại.';
+
+      const telemetryLine =
+        dataMode === 'REAL' && !isEsp32Online
+          ? 'Không có chỉ số cảm biến trực tiếp vì ESP32 đang OFFLINE.'
+          : `DHT22: ${tempVal}°C, độ ẩm ${humVal}%; MQ-135: ${adcVal} ADC (${aqiVal} AQI); Quạt lọc: ${fanLabel}.`;
 
       const response = await Promise.race([
         ai.models.generateContent({
           model: 'gemini-4-hydrogen',
-          contents: `Câu hỏi của người cao tuổi: "${question}"\n\n(Dữ liệu phụ trợ nếu người hỏi có đề cập — không khí phòng ${env.aqi} AQI, ${env.temperature}°C, độ ẩm ${env.humidity}%; lịch thuốc: ${trayList})`,
+          contents: `Câu hỏi: "${question}"\n\nNgữ cảnh hệ thống:\n- ${modeDescriptor}\n- Chỉ số cảm biến: ${telemetryLine}\n- Lịch 4 khay thuốc: ${traySummary}`,
           config: {
             thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-            systemInstruction:
-              'Bạn là Bác sĩ gia đình tận tâm tư vấn cho người cao tuổi Việt Nam. Hãy TRẢ LỜI TRỰC TIẾP VÀO ĐÚNG TRỌNG TÂM CÂU HỎI VÀ TRIỆU CHỨNG mà người bệnh nêu ra (ví dụ: nếu hỏi mệt, chóng mặt kèm huyết áp cao thì hướng dẫn từng bước 1-2-3 cần làm gì ngay lúc này, điều cần tránh, và dấu hiệu nguy hiểm cần gọi 115). KHÔNG lan man sang cảm biến không khí hay khay thuốc nếu câu hỏi không hỏi về chúng. Dùng tiếng Việt ấm áp, kính trọng (xưng "bác sĩ", gọi "bác"), trình bày từng bước ngắn gọn, KHÔNG dùng ký tự markdown (* hay #), trả lời khoảng 4-5 câu rõ ràng để hệ thống có thể đọc to.',
+            systemInstruction: [
+              'Bạn là Trợ lý Y tế & Thiết bị gia đình SMART HEALTHCARE dành cho người cao tuổi Việt Nam và người chăm sóc.',
+              'Nhiệm vụ chính: (1) Giải thích dễ hiểu các chỉ số môi trường DHT22 (nhiệt độ °C, độ ẩm %), MQ-135 (tín hiệu khí/mùi theo ADC 0-4095, KHÔNG phải cảm biến bụi PM2.5) và trạng thái quạt 3 mức; (2) Hướng dẫn cách sử dụng hộp 4 khay thuốc, cảm biến hồng ngoại xác nhận đã uống, nút SOS; (3) Giải đáp thắc mắc sức khỏe thường thức đúng trọng tâm.',
+              'QUY TẮC AN TOÀN BẮT BUỘC:',
+              '- TUYỆT ĐỐI KHÔNG tự chẩn đoán bệnh thay bác sĩ và KHÔNG kê đơn hay tự ý khuyên thay đổi/tăng/giảm liều thuốc.',
+              '- Nếu chế độ đang xem là SIMULATION, BẮT BUỘC nhắc rõ ràng rằng các số liệu đang hiển thị chỉ là dữ liệu MÔ PHỎNG để trình diễn, không phải số đo thật của bệnh nhân.',
+              '- Nếu ESP32 đang OFFLINE ở chế độ REAL, không suy diễn chỉ số cũ như dữ liệu trực tiếp.',
+              '- Luôn nhấn mạnh thông tin chỉ mang tính chất tham khảo và khuyên liên hệ bác sĩ/115 khi có triệu chứng nguy hiểm.',
+              '- Dùng tiếng Việt ấm áp, kính trọng (xưng "trợ lý" hoặc "bác sĩ AI", gọi "bác"), trình bày 3-5 ý rõ ràng, KHÔNG dùng ký tự markdown (*, #, `).',
+            ].join('\n'),
           },
         }),
-        new Promise<null>((resolve) => setTimeout(() => resolve(null), 6000)),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 6500)),
       ]);
 
       const cleanText =
@@ -959,13 +1051,15 @@ async function startServer() {
           ? response.text.replace(/[*#`]/g, '').trim()
           : '';
       res.json({
-        answer: cleanText || buildFallbackDoctorReply(question),
+        answer:
+          cleanText ||
+          buildFallbackDoctorReply(question, { dataMode, isEsp32Online }),
         source: cleanText ? 'gemini' : 'fallback',
       });
     } catch (err) {
       console.error('Gemini Doctor AI error:', err);
       res.json({
-        answer: buildFallbackDoctorReply(question),
+        answer: buildFallbackDoctorReply(question, { dataMode, isEsp32Online }),
         source: 'fallback',
       });
     }

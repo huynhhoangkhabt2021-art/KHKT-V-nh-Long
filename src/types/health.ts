@@ -4,18 +4,49 @@ export type FeelingMood = 'Khỏe' | 'Tạm ổn' | 'Hơi mệt';
 
 export type HealthTone = 'safe' | 'warning' | 'danger';
 
+export type DataMode = 'REAL' | 'SIMULATION';
+
+export type FanMode = 'auto' | 'manual';
+
 export type UserRole =
-  | 'elderly'
+  | 'admin'
   | 'caregiver'
+  | 'elderly'
   | 'relative'
   | 'doctor';
 
 export type PurifierLevel = 0 | 1 | 2 | 3;
 
+export type MedicationDispenseState =
+  | 'waiting'
+  | 'due'
+  | 'dispensing'
+  | 'dispensed'
+  | 'failed'
+  | 'confirmed_taken';
+
+export type AlertCategory =
+  | 'med_due'
+  | 'med_failed'
+  | 'env_abnormal'
+  | 'esp32_offline'
+  | 'sensor_error'
+  | 'manual_sos';
+
+export type AlertStatus = 'new' | 'acknowledged' | 'resolved';
+
+export type ActivityEventType =
+  | 'environment'
+  | 'dispense'
+  | 'fan'
+  | 'alert';
+
 export type AppView =
   | 'home'
   | 'sensors'
   | 'trays'
+  | 'alerts'
+  | 'history'
   | 'health-record'
   | 'sos'
   | 'doctor-ai'
@@ -31,42 +62,142 @@ export interface AuthUser {
   createdAt: string;
 }
 
+export interface ExtraSensorReading {
+  id: string;
+  label: string;
+  value: number | string;
+  unit: string;
+  status?: HealthTone;
+}
+
 export interface MedicationDose {
   id: string;
   trayNumber: 1 | 2 | 3 | 4;
   period: DayPeriod;
   time: string; // HH:MM
   medicineName: string;
+  quantity?: string; // Số lượng (VD: "1 viên", "2 viên")
   dosageNote: string;
-  preMealNote: string; // Lưu ý trước khi uống thuốc
+  preMealNote: string; // Hướng dẫn / Lưu ý trước khi uống thuốc
   servoAngle: number;
+  dispenseState?: MedicationDispenseState;
   taken: boolean;
-  takenAt?: string; // HH:MM
+  takenAt?: string; // HH:MM (lúc thực sự xác nhận uống)
+  dispensedAt?: string; // HH:MM (lúc khay vừa đẩy ra)
+  failureReason?: string;
   alarmActive?: boolean; // Đang bật đèn LED & âm thanh nhắc uống chờ cảm biến hồng ngoại
   irClearedAt?: string;
+  device_id?: string;
+  timestamp?: string;
+  source?: string;
 }
 
 export interface EnvironmentReading {
+  device_id?: string;
+  timestamp?: string; // ISO or epoch string
+  receivedAtMs?: number; // Epoch ms when packet was created/received
   aqi: number;
-  pm25?: number;
+  mq135Adc?: number; // Raw ADC 0..4095 from MQ-135
   mq135Ppm: number;
-  temperature: number; // °C
-  humidity: number; // %
+  hasDustSensor?: boolean; // True ONLY when a dedicated dust sensor (e.g. PMS5003/GP2Y10) is attached
+  pm25?: number;
+  temperature: number; // DHT22 °C
+  humidity: number; // DHT22 %
+  fanLevel?: PurifierLevel;
+  fanMode?: FanMode;
   fanSpeed?: number | string;
-  source: 'seed' | 'esp32-http' | 'esp32-serial' | 'firebase-rtdb';
+  sensorError?: string | null;
+  extraSensors?: ExtraSensorReading[];
+  source:
+    | 'seed'
+    | 'esp32-http'
+    | 'esp32-serial'
+    | 'firebase-rtdb'
+    | 'esp32-rtdb'
+    | 'simulation';
+  updatedAt: string;
+}
+
+export interface EnvironmentHistoryPoint {
+  id: string;
+  timestamp: string;
+  timeLabel: string;
+  temperature: number;
+  humidity: number;
+  mq135Adc: number;
+  aqi: number;
+  fanLevel: PurifierLevel;
+  mode: DataMode;
+  device_id: string;
+  source: string;
+}
+
+export interface DispenseHistoryEntry {
+  id: string;
+  trayNumber: 1 | 2 | 3 | 4;
+  period: DayPeriod;
+  medicineName: string;
+  quantity: string;
+  state: MedicationDispenseState;
+  detail: string;
+  timestamp: string;
+  dateKey: string; // YYYY-MM-DD
+  mode: DataMode;
+  device_id: string;
+  source: string;
+}
+
+export interface AlertCenterItem {
+  id: string;
+  category: AlertCategory;
+  categoryLabel: string;
+  severity: 'info' | 'warning' | 'critical';
+  title: string;
+  message: string;
+  status: AlertStatus;
+  timestamp: string;
+  dateKey: string; // YYYY-MM-DD
+  mode: DataMode;
+  device_id: string;
+  source: string;
+  resolvedAt?: string;
+}
+
+export interface ActivityHistoryEntry {
+  id: string;
+  type: ActivityEventType;
+  typeLabel: string;
+  summary: string;
+  details: string;
+  severity?: 'info' | 'warning' | 'critical';
+  timestamp: string;
+  dateKey: string; // YYYY-MM-DD
+  mode: DataMode;
+  device_id: string;
+  source: string;
+}
+
+export interface SyncStatusState {
+  status: 'idle' | 'syncing' | 'synced' | 'error';
+  message: string;
   updatedAt: string;
 }
 
 export interface HardwareAlertState {
   isAlert: boolean;
   message: string;
+  category?: AlertCategory;
+  severity?: 'info' | 'warning' | 'critical';
+  status?: AlertStatus;
+  device_id?: string;
   timestamp?: string;
   source?: string;
 }
 
 export interface AutoPurifierStatus {
   on: boolean;
-  autoMode: true;
+  autoMode: boolean;
+  fanMode?: FanMode;
   level: PurifierLevel;
   levelLabel: string;
   reason: string;
@@ -110,7 +241,6 @@ export interface MedicalRecordPrescriptionRow {
 }
 
 export interface MedicalRecordProfile {
-  // Header metadata
   managingAgency: string;
   facilityName: string;
   department: string;
@@ -118,7 +248,6 @@ export interface MedicalRecordProfile {
   recordCode: string;
   archiveNumber: string;
 
-  // I. Thông tin hành chính & định danh người bệnh
   fullNameUpper: string;
   birthDate: string;
   gender: '' | 'Nam' | 'Nữ' | 'Khác';
@@ -132,14 +261,12 @@ export interface MedicalRecordProfile {
   emergencyContactPhone: string;
   admissionTime: string;
 
-  // II. Lý do khám bệnh & Tiền sử bệnh lý
   chiefComplaint: string;
   illnessHistory: string;
   allergyHistory: MedicalRecordAllergyRow;
   personalHistory: MedicalRecordAllergyRow;
   familyHistory: MedicalRecordAllergyRow;
 
-  // III. Khám lâm sàng
   pulse: string;
   temperature: string;
   bloodPressure: string;
@@ -149,10 +276,8 @@ export interface MedicalRecordProfile {
   generalExam: string;
   organExam: string;
 
-  // IV. Chỉ định & Kết quả cận lâm sàng
   labRows: MedicalRecordLabRow[];
 
-  // V. Chẩn đoán & Phác đồ điều trị
   preliminaryDiagnosis: string;
   preliminaryIcd: string;
   confirmedDiagnosis: string;
@@ -161,7 +286,6 @@ export interface MedicalRecordProfile {
   comorbiditiesIcd: string;
   prescriptions: MedicalRecordPrescriptionRow[];
 
-  // VI. Tổng kết hồ sơ & Kết thúc đợt điều trị
   dischargeTime: string;
   dischargeOutcome:
     | ''
@@ -172,7 +296,6 @@ export interface MedicalRecordProfile {
     | 'Chuyển tuyến';
   doctorAdvice: string;
 
-  // VII. Xác thực điện tử & Chữ ký số
   patientSignature: string;
   doctorSignature: string;
   directorSignature: string;
@@ -196,12 +319,14 @@ export interface SosEvent {
 
 export interface Esp32PendingCommand {
   id: string;
-  type: 'OPEN_TRAY' | 'STOP_ALARM';
-  trayNumber: 1 | 2 | 3 | 4;
-  servoAngle: number;
-  medicineName: string;
-  ledOn: boolean;
-  audioAlert: boolean;
+  type: 'OPEN_TRAY' | 'STOP_ALARM' | 'SET_FAN';
+  trayNumber?: 1 | 2 | 3 | 4;
+  servoAngle?: number;
+  medicineName?: string;
+  ledOn?: boolean;
+  audioAlert?: boolean;
+  fanMode?: FanMode;
+  fanLevel?: PurifierLevel;
   createdAt: string;
 }
 

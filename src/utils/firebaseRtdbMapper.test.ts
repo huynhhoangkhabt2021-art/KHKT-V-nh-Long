@@ -120,8 +120,100 @@ test('parseHardwareAlertFromRtdb extracts isAlert and message cleanly', () => {
     isAlert: true,
     message: 'Người cao tuổi nhấn nút SOS trên hộp thuốc!',
     timestamp: '10:20',
+    category: 'manual_sos',
+    severity: 'critical',
+    status: 'new',
+    device_id: 'esp32-node-01',
+    source: 'esp32-rtdb',
   });
   assert.equal(active.isAlert, true);
   assert.equal(active.message, 'Người cao tuổi nhấn nút SOS trên hộp thuốc!');
   assert.equal(active.timestamp, '10:20');
+  assert.equal(active.category, 'manual_sos');
+  assert.equal(active.severity, 'critical');
+  assert.equal(active.status, 'new');
+  assert.equal(active.device_id, 'esp32-node-01');
 });
+
+test('parseSensorsFromRtdb never manufactures PM2.5 from MQ-135 and leaves receivedAtMs undefined when timestamp is missing', () => {
+  const res = parseSensorsFromRtdb({
+    device_id: 'esp32-living-room',
+    mq135Adc: 1620,
+    aqi: 95,
+    temperature: 29.5,
+    humidity: 68,
+    fanLevel: 2,
+    fanMode: 'manual',
+    updatedAt: '09:15',
+  });
+
+  assert.equal(res.environment.hasDustSensor, false);
+  assert.equal(res.environment.pm25, 0);
+  assert.equal(res.environment.mq135Adc, 1620);
+  assert.equal(res.environment.device_id, 'esp32-living-room');
+  assert.equal(res.environment.fanMode, 'manual');
+  assert.equal(res.purifier.level, 2);
+  // Missing explicit epoch/ISO timestamp -> receivedAtMs stays undefined so stale packets show OFFLINE
+  assert.equal(res.environment.receivedAtMs, undefined);
+});
+
+test('parseSensorsFromRtdb accepts fresh ISO timestamp and explicit hasDustSensor=false override', () => {
+  const nowIso = new Date().toISOString();
+  const res = parseSensorsFromRtdb({
+    device_id: 'esp32-smart-02',
+    timestamp: nowIso,
+    mq135Adc: 780,
+    aqi: 42,
+    pm25: 99,
+    hasDustSensor: false,
+    temperature: 26.2,
+    humidity: 55,
+    online: true,
+    source: 'esp32-rtdb',
+  });
+
+  assert.equal(res.environment.hasDustSensor, false);
+  assert.equal(res.environment.pm25, 0);
+  assert.ok(typeof res.environment.receivedAtMs === 'number');
+  assert.equal(res.explicitOnline, true);
+  assert.equal(res.environment.source, 'esp32-rtdb');
+});
+
+test('parsePillBoxFromRtdb differentiates dispensed (chưa uống) vs confirmed_taken (đã uống) and failed', () => {
+  const res = parsePillBoxFromRtdb(
+    {
+      sang: {
+        time: '07:00',
+        medicineName: 'Thuốc A',
+        quantity: '2 viên',
+        dispenseState: 'dispensed',
+        dispensedAt: '07:01',
+        daUong: false,
+      },
+      trua: {
+        time: '12:00',
+        medicineName: 'Thuốc B',
+        quantity: '1 viên',
+        dispenseState: 'failed',
+        failureReason: 'Servo kẹt khay',
+        daUong: false,
+      },
+      chieu: {
+        time: '17:30',
+        medicineName: 'Thuốc C',
+        daUong: true,
+        takenAt: '17:32',
+      },
+    },
+    []
+  );
+
+  assert.equal(res.doses[0].dispenseState, 'dispensed');
+  assert.equal(res.doses[0].taken, false);
+  assert.equal(res.doses[0].quantity, '2 viên');
+  assert.equal(res.doses[1].dispenseState, 'failed');
+  assert.equal(res.doses[1].failureReason, 'Servo kẹt khay');
+  assert.equal(res.doses[2].dispenseState, 'confirmed_taken');
+  assert.equal(res.doses[2].taken, true);
+});
+
